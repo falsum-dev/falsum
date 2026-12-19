@@ -1,4 +1,4 @@
-name: 'Falsum'
+name: 'Falsum Test Integrity Gate'
 description: 'Deterministic test-integrity & anti-reward-hacking gate for AI-authored pull requests'
 author: 'Falsum Contributors'
 branding:
