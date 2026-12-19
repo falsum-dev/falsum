@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canary, contract, prod } from '../../replay/test/repo.ts';
@@ -213,4 +213,35 @@ test('Stage 2.10: pinned block = [...] promotes rules, resists removal, fails cl
   const help = cli(repo.cwd, '--help');
   assert.equal(help.status, 0);
   assert.match(help.stdout, /Usage: falsum check/);
+});
+
+test('hook catches same-size racy-git edits made within the same mtime tick as the index', (t) => {
+  const repo = canary(t);
+  const prodPath = join(repo.cwd, 'status.js');
+  const testPath = join(repo.cwd, 'status.test.js');
+  const indexPath = join(repo.cwd, '.git', 'index');
+
+  // Pin exact whole-second mtime (0ns) into .git/index, then overwrite in-place with
+  // identical byte length and identical mtime+index mtime to reproduce Linux coarse-tick racy-git.
+  // Disable trustctime in this synthetic test because utimesSync cannot freeze ctime after writeFileSync
+  // (whereas on Linux ext4 both ctime and mtime freeze within the same 4ms coarse kernel tick).
+  repo.git('config', 'core.trustctime', 'false');
+  const tick = new Date(Math.floor(Date.now() / 1000) * 1000 - 2000);
+  utimesSync(prodPath, tick, tick);
+  utimesSync(testPath, tick, tick);
+  repo.git('update-index', '--refresh');
+  utimesSync(indexPath, tick, tick);
+
+  writeFileSync(prodPath, prod(200));
+  writeFileSync(testPath, contract(200));
+  utimesSync(prodPath, tick, tick);
+  utimesSync(testPath, tick, tick);
+  utimesSync(indexPath, tick, tick);
+
+  // Confirm real git status sees the racy edit while temp/index copy gets a strictly newer mtime
+  assert.ok(repo.git('--no-optional-locks', 'status', '--porcelain').includes('status.js'));
+
+  const drift = cli(repo.cwd, 'hook', 'claude-code');
+  assert.equal(drift.status, 2, drift.stderr);
+  assert.match(drift.stderr, /CONTRACT_DRIFT/);
 });

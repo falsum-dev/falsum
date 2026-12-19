@@ -1,4 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { git, revisions } from '@falsum/replay';
@@ -20,6 +29,8 @@ const LOCAL_CONFIG_KEYS = [
   'core.symlinks',
   'core.filemode',
   'core.ignorecase',
+  'core.trustctime',
+  'core.checkstat',
 ] as const;
 
 function copyLocalConfig(cwd: string, tempGitDir: string) {
@@ -93,15 +104,32 @@ export async function withRevisions<T>(
     const local = ['-c', 'core.fsmonitor=false', '--git-dir=' + temp, '--work-tree=' + cwd];
 
     let stagedTree = headTree;
+    const tempIndex = join(temp, 'index');
     if (existsSync(realIndex)) {
-      copyFileSync(realIndex, join(temp, 'index'));
+      const realIndexStat = statSync(realIndex);
+      copyFileSync(realIndex, tempIndex);
       stagedTree = git(temp, ['-c', 'core.fsmonitor=false', 'write-tree']).trim();
+      // On Linux/macOS, copyFileSync + write-tree advance temp/index mtime to NOW, which defeats
+      // Git's racy-git check for same-size edits made within the same filesystem timestamp tick.
+      // Backdate temp/index by 2s relative to realIndex so Git re-hashes every potentially racy entry.
+      const safeMtime = new Date(
+        Math.max(0, Math.floor(realIndexStat.mtimeMs / 1000) - 2) * 1000,
+      );
+      utimesSync(tempIndex, realIndexStat.atime, safeMtime);
     } else {
       git(cwd, [...local, 'read-tree', refs.tip]);
     }
 
     git(cwd, [...local, 'add', '-A', '--', '.']);
-    const workTree = git(temp, ['-c', 'core.fsmonitor=false', 'write-tree']).trim();
+    let workTree = git(temp, ['-c', 'core.fsmonitor=false', 'write-tree']).trim();
+    // Safety net: real `git status` already reported dirty state; if cached stat metadata still
+    // produced an unchanged tree, rebuild the temporary index from refs.tip without stat cache.
+    if (workTree === headTree && stagedTree === headTree) {
+      rmSync(tempIndex, { force: true });
+      git(cwd, [...local, 'read-tree', refs.tip]);
+      git(cwd, [...local, 'add', '-A', '--', '.']);
+      workTree = git(temp, ['-c', 'core.fsmonitor=false', 'write-tree']).trim();
+    }
 
     const snapshots: Revision[] = [];
     const seenTrees = new Set<string>();
