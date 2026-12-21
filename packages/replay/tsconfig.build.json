@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "rewriteRelativeImportExtensions": true,
+    "erasableSyntaxOnly": true,
+    "declarationMap": false,
+    "sourceMap": false
+  },
+  "references": [{ "path": "../core/tsconfig.build.json" }],
+  "include": ["src/**/*.ts"]
+}

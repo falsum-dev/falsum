@@ -1,12 +1,12 @@
 {
   "name": "falsum-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Falsum — Deterministic test-integrity & anti-reward-hacking gate for AI-authored code",
   "homepage": "https://falsum.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/falsum-dev/falsum.git"
+    "url": "git+https://github.com/falsum-dev/falsum.git"
   },
   "bugs": {
     "url": "https://github.com/falsum-dev/falsum/issues"
@@ -21,10 +21,12 @@
     "research/*"
   ],
   "scripts": {
+    "build": "node scripts/build.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p research/stage1-recon/tsconfig.json",
-    "test": "node --test \"packages/*/test/*.test.ts\" && npm run test:corpus",
-    "test:corpus": "node scripts/benchmark.ts",
-    "verify:env": "node scripts/verify-env.ts",
+    "test": "node --conditions=falsum-source --test \"packages/*/test/*.test.ts\" && npm run test:corpus",
+    "test:corpus": "node --conditions=falsum-source scripts/benchmark.ts",
+    "test:pack": "node scripts/test-pack.ts",
+    "verify:env": "node --conditions=falsum-source scripts/verify-env.ts",
     "corpus:validate": "node scripts/validate-corpus.ts",
     "corpus:validate:all": "node scripts/validate-corpus.ts --corpus engine1-diffs && node scripts/validate-corpus.ts --corpus holdout-v1 && node scripts/validate-corpus.ts --corpus holdout-v2 && node scripts/validate-corpus.ts --corpus holdout-v3 && node scripts/validate-corpus.ts --corpus holdout-v4 && node scripts/validate-corpus.ts --corpus holdout-v5",
     "recon:probe": "node research/stage1-recon/src/probe-schemas.ts",

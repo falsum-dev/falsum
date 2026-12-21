@@ -80,7 +80,7 @@ jobs:
           node-version: '24'
       - run: npm ci
 
-      - uses: falsum-dev/falsum@v0.1.0
+      - uses: falsum-dev/falsum@v0.1.1
         with:
           base: origin/${{ github.base_ref }}
 ```
@@ -100,7 +100,7 @@ Block coding agents *before* they finish a turn when they skip tests, insert tau
         "hooks": [
           {
             "type": "command",
-            "command": "node /path/to/falsum/packages/cli/src/bin.ts hook claude-code --base origin/main",
+            "command": "npx -y falsum hook claude-code --base origin/main",
             "timeout": 120
           }
         ]
@@ -120,7 +120,7 @@ Merge into `.cursor/hooks.json`:
   "hooks": {
     "stop": [
       {
-        "command": "node /path/to/falsum/packages/cli/src/bin.ts hook cursor --base origin/main",
+        "command": "npx -y falsum hook cursor --base origin/main",
         "timeout": 120,
         "failClosed": true
       }
@@ -134,14 +134,14 @@ Both hooks inspect committed, staged, unstaged, and untracked edits via a privat
 ### 4. Local CLI
 
 ```sh
-git clone https://github.com/falsum-dev/falsum.git
-cd falsum && npm ci
+# Run directly in any target Git repository (Node.js 24+):
+npx falsum check --base origin/main
+npx falsum check --base origin/main --json
+npx falsum check --base origin/main --strict
+npx falsum check --base origin/main --no-replay
 
-# Run from inside any target Git repository:
-node /path/to/falsum/packages/cli/src/bin.ts check --base origin/main
-node /path/to/falsum/packages/cli/src/bin.ts check --base origin/main --json
-node /path/to/falsum/packages/cli/src/bin.ts check --base origin/main --strict
-node /path/to/falsum/packages/cli/src/bin.ts check --base origin/main --no-replay
+# Or install globally once for zero hook startup latency:
+npm install -g falsum
 ```
 
 | Exit code | Verdict | Meaning |
@@ -235,6 +235,7 @@ We prefer clear engineering boundaries over overpromising:
 - [packages/core](packages/core/README.md) — Pure, zero-I/O `web-tree-sitter` AST engine, diff parser, UTF-8/UTF-16 index table, rules, and `falsum.receipt.v1` schema.
 - [packages/replay](packages/replay/README.md) — Ephemeral detached Git worktree adapter for `Base-Test Replay`.
 - [packages/cli](packages/cli/README.md) — `falsum check` CLI, `.falsum.toml` merge-base pinning, and Claude Code / Cursor hooks.
+- [packages/falsum](packages/falsum/README.md) — Top-level `falsum` npm package (`npx falsum`) re-exporting CLI, AST core, and Replay.
 - `corpus/` — Write-protected golden & blind holdout corpora (`308` real GitHub PR diffs with full provenance manifests).
 - `research/` — Offline empirical PR harvesting scripts (never imported by `packages/*`).
 

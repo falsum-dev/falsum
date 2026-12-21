@@ -8,6 +8,7 @@ Runtime baseline: **Node.js 24+ (ESM, TypeScript strict)**, **npm workspaces**, 
 - `packages/core/` — Pure deterministic domain logic: unified diff parser, `web-tree-sitter` AST engine, `Utf8ToUtf16IndexTable`, Tier-A/Tier-B rule engine, receipt schema (`falsum.receipt.v1`). **Forbidden:** `node:fs`, `node:child_process`, network calls, git CLI.
 - `packages/replay/` — Layer 2 `Base-Test Replay` adapter: creates isolated ephemeral `git worktree`, replays untouched `merge-base` tests against `HEAD` production code, enforces fail-closed timeouts and cleanup.
 - `packages/cli/` — Thin CLI & coding-agent hooks (`Claude Code`, `Cursor`) + exit codes (`0` pass, `1` cheat detected, `2` infra/config error).
+- `packages/falsum/` — Top-level `falsum` npm package (`npx falsum`) re-exporting CLI binary and public programmatic API.
 - `corpus/` — **WRITE-PROTECTED** golden dataset of real audited PR diffs (`cheats/` and `benign/`).
 - `research/` — Empirical PR reconnaissance & dataset scripts. Never imported by `packages/*`.
 
@@ -38,7 +39,10 @@ Runtime baseline: **Node.js 24+ (ESM, TypeScript strict)**, **npm workspaces**, 
 
 - LF line endings everywhere (`.gitattributes` + `.editorconfig`) — critical on Windows so diff offsets are deterministic.
 - Never commit `research/stage1-recon/cache/`, bulk `.parquet` files, or raw uncurated diff dumps.
-- Run `npm run verify:env`, `npm run corpus:validate:all`, `npm run typecheck`, and `npm test` before claiming any change is complete.
+- **Corpus secret hygiene:** Before committing or pushing new real-world PR diffs into `corpus/`, scan for leaked third-party credentials/tokens (GitHub Push Protection `GH013`) and redact them without altering AST/verdict semantics.
+- **Cross-platform temporary Git index:** When building temporary Git index snapshots in hooks (`packages/cli/src/repository.ts`), preserve racy-git protection across Linux and Windows (`utimesSync` backdate after `write-tree` + `read-tree`) so same-size edits cannot slip through.
+- **Node 24 npm packaging:** Node 24 refuses executing `.ts` files inside `node_modules/` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`). Before publishing any package to npm, emit compiled `dist/*.js` + `.d.ts` via `tsc` (`rewriteRelativeImportExtensions: true`), test installing packed tarballs into a clean `node_modules/`, and never publish empty placeholder packages.
+- Run `npm run verify:env`, `npm run corpus:validate:all`, `npm run typecheck`, `npm run build`, `npm test`, and `npm run test:pack` before claiming any change is complete.
 
 ## 4. Evidence-First & Anti-Sycophancy Discipline
 

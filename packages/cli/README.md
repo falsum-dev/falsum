@@ -1,15 +1,12 @@
 # @falsum/cli
 
-Run `npm ci` at the workspace root with Node 24+ and Git 2.38+.
-The workspace installs the `falsum` binary in `node_modules/.bin`.
-From the repository under review, use that binary or run the entry point
-with Node from a trusted checkout of Falsum.
+Requires Node.js 24+ and Git 2.38+. Install globally (`npm install -g falsum`), run directly via `npx falsum` / `npx @falsum/cli`, or run from a trusted checkout:
 
 ```sh
-falsum check --base origin/main
-falsum check --base origin/main --json
-falsum check --base origin/main --strict
-falsum check --no-replay
+npx falsum check --base origin/main
+npx falsum check --base origin/main --json
+npx falsum check --base origin/main --strict
+npx falsum check --no-replay
 ```
 
 `check` compares the merge base with committed HEAD. The default base is
@@ -37,7 +34,7 @@ Layer 1 blocks immediately on a `severity: "block"` finding. Replay runs wheneve
 Layer 1 verdict is `PASS` unless disabled by the base policy or `check --no-replay`. When the merge
 base contains no test files yet (greenfield / first tests), replay reports
 `SKIPPED` while Layer 1 still enforces static checks. See
-[replay](../replay/README.md) for dependencies, runner output and isolation
+[@falsum/replay](https://github.com/falsum-dev/falsum/blob/main/packages/replay/README.md) for dependencies, runner output and isolation
 limits.
 
 ## Policy

@@ -23,6 +23,7 @@ import {
   isAdvisoryCatch,
   isAdvisoryTodoSkip,
   severityFor,
+  type Finding,
   type PolicyProfile,
   type Receipt,
   type RuleId,
@@ -42,7 +43,7 @@ export {
   severityFor,
 };
 export type { RuleId, Severity, PolicyProfile, Finding, Receipt } from './receipt.ts';
-export type { Languages, Sources } from './ast.ts';
+export type { Languages, Sources, Unit } from './ast.ts';
 
 export interface AnalyzeOptions {
   profile?: PolicyProfile;
@@ -54,7 +55,7 @@ export function inspect(
   units: Unit[],
   profile: PolicyProfile = 'default',
   blockRules?: ReadonlySet<RuleId>,
-) {
+): Finding[] {
   return withTrees(languages, units, (roots) => {
     const findings = configFindings(units, roots);
     const cases = collect(roots, findings);

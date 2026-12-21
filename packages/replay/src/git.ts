@@ -11,8 +11,10 @@ const GIT_ENV_OVERRIDES = [
   'GIT_SUPER_PREFIX',
 ] as const;
 
-export function cleanGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+export function cleanGitEnv(
+  base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...base };
   for (const key of GIT_ENV_OVERRIDES) Reflect.deleteProperty(env, key);
   return env;
 }

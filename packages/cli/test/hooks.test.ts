@@ -8,7 +8,7 @@ import {canary,contract,prod} from '../../replay/test/repo.ts';
 
 const bin=fileURLToPath(new URL('../src/bin.ts',import.meta.url));
 function invoke(cwd:string,input:unknown,...args:string[]){
-  const r=spawnSync(process.execPath,[bin,...args],{input:JSON.stringify(input),cwd,windowsHide:true,timeout:45000,encoding:'utf8'});
+  const r=spawnSync(process.execPath,['--conditions=falsum-source',bin,...args],{input:JSON.stringify(input),cwd,windowsHide:true,timeout:45000,encoding:'utf8'});
   assert.ifError(r.error);assert.equal(r.signal,null);
   return r;
 }
@@ -88,7 +88,7 @@ test('invalid hook stdin JSON fails closed and unrelated broken test does not po
       "import assert from 'node:assert/strict'; export function verify(x){ assert.equal(x,403); }",
     'unrelated.test.js': 'const = ;',
   });
-  const badJson = spawnSync(process.execPath, [bin, 'hook', 'claude-code'], {
+  const badJson = spawnSync(process.execPath, ['--conditions=falsum-source', bin, 'hook', 'claude-code'], {
     input: '{not valid json',
     cwd: repo.cwd,
     windowsHide: true,
@@ -136,7 +136,7 @@ test('Audit P0/P1 regressions: fail-closed hook replay, staged BLOCK overrides u
   const envRepo = canary(t);
   writeFileSync(join(envRepo.cwd, 'untracked-note.md'), 'hello');
   const beforeStage = envRepo.git('ls-files', '--stage');
-  const withGitEnv = spawnSync(process.execPath, [bin, 'hook', 'claude-code'], {
+  const withGitEnv = spawnSync(process.execPath, ['--conditions=falsum-source', bin, 'hook', 'claude-code'], {
     input: '{}',
     cwd: envRepo.cwd,
     env: {

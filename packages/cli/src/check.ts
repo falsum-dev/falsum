@@ -16,6 +16,8 @@ import {
 import { blobs, git, grammars, paths, replay } from '@falsum/replay';
 import type { Revision } from './repository.ts';
 
+export type { Revision };
+
 function policy(text: string) {
   const data = parse(text);
   for (const key of Object.keys(data))

@@ -40,11 +40,17 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Build npm distribution packages
+        run: npm run build
+
       - name: Run unit, integration, replay, hook, and dev-corpus tests
         run: npm test
+
+      - name: Verify packed npm tarballs in clean node_modules
+        run: npm run test:pack
 
       - name: Dogfood Falsum on pull request
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
         env:
           BASE_REF: origin/${{ github.base_ref }}
-        run: node packages/cli/src/bin.ts check --base "$BASE_REF" --no-replay
+        run: node packages/cli/dist/bin.js check --base "$BASE_REF" --no-replay

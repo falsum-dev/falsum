@@ -1,24 +1,43 @@
 {
   "name": "@falsum/replay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Isolated Git worktree Base-Test Replay adapter for Falsum",
   "homepage": "https://falsum.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/falsum-dev/falsum.git",
+    "url": "git+https://github.com/falsum-dev/falsum.git",
     "directory": "packages/replay"
   },
-  "type": "module",
-  "exports": "./src/index.ts",
+  "bugs": {
+    "url": "https://github.com/falsum-dev/falsum/issues"
+  },
   "license": "Apache-2.0",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "falsum-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepublishOnly": "node -e \"import('node:fs').then(f=>{if(!f.existsSync('dist/index.js')||!f.existsSync('dist/index.d.ts')){console.error('Run npm run build from repo root before publishing');process.exit(1)}})\""
+  },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "node": ">=24.0.0"
   },
   "dependencies": {
-    "@falsum/core": "0.1.0",
+    "@falsum/core": "0.1.1",
     "@vscode/tree-sitter-wasm": "^0.3.1",
     "web-tree-sitter": "~0.25.10"
   }

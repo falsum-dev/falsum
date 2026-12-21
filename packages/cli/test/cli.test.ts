@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { utimesSync, writeFileSync } from 'node:fs';
+import { readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canary, contract, prod } from '../../replay/test/repo.ts';
 
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url));
+const cliPkgVersion: string = (
+  JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    version: string;
+  }
+).version;
 function cli(cwd: string, ...args: string[]) {
-  const r = spawnSync(process.execPath, [bin, ...args], {
+  const r = spawnSync(process.execPath, ['--conditions=falsum-source', bin, ...args], {
     cwd,
     encoding: 'utf8',
     timeout: 30000,
@@ -209,7 +214,7 @@ test('Stage 2.10: pinned block = [...] promotes rules, resists removal, fails cl
   // --version and --help return 0 cleanly
   const ver = cli(repo.cwd, '--version');
   assert.equal(ver.status, 0);
-  assert.equal(ver.stdout.trim(), '0.1.0');
+  assert.equal(ver.stdout.trim(), cliPkgVersion);
   const help = cli(repo.cwd, '--help');
   assert.equal(help.status, 0);
   assert.match(help.stdout, /Usage: falsum check/);

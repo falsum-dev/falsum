@@ -1,0 +1,55 @@
+{
+  "name": "falsum",
+  "version": "0.1.1",
+  "description": "Deterministic, zero-LLM test-integrity & anti-reward-hacking gate for AI-authored TypeScript/JS PRs",
+  "homepage": "https://falsum.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/falsum-dev/falsum.git",
+    "directory": "packages/falsum"
+  },
+  "bugs": {
+    "url": "https://github.com/falsum-dev/falsum/issues"
+  },
+  "keywords": [
+    "testing",
+    "ci",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "reward-hacking",
+    "tree-sitter",
+    "typescript"
+  ],
+  "license": "Apache-2.0",
+  "type": "module",
+  "types": "./index.d.ts",
+  "bin": {
+    "falsum": "bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "bin.js",
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@falsum/cli": "0.1.1",
+    "@falsum/core": "0.1.1",
+    "@falsum/replay": "0.1.1"
+  }
+}

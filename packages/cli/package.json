@@ -1,12 +1,15 @@
 {
   "name": "@falsum/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "CLI and coding-agent hooks for Falsum deterministic test-integrity verification",
   "homepage": "https://falsum.dev",
   "repository": {
     "type": "git",
-    "url": "https://github.com/falsum-dev/falsum.git",
+    "url": "git+https://github.com/falsum-dev/falsum.git",
     "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/falsum-dev/falsum/issues"
   },
   "keywords": [
     "testing",
@@ -20,18 +23,39 @@
   ],
   "license": "Apache-2.0",
   "type": "module",
+  "types": "./dist/check.d.ts",
   "bin": {
-    "falsum": "src/bin.ts"
+    "falsum-cli": "dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "falsum-source": "./src/check.ts",
+      "types": "./dist/check.d.ts",
+      "default": "./dist/check.js"
+    },
+    "./bin": {
+      "falsum-source": "./src/bin.ts",
+      "default": "./dist/bin.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "prepublishOnly": "node -e \"import('node:fs').then(f=>{if(!f.existsSync('dist/bin.js')||!f.existsSync('dist/check.js')||!f.existsSync('dist/check.d.ts')){console.error('Run npm run build from repo root before publishing');process.exit(1)}})\""
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "node": ">=24.0.0"
   },
   "dependencies": {
-    "@falsum/core": "0.1.0",
-    "@falsum/replay": "0.1.0",
+    "@falsum/core": "0.1.1",
+    "@falsum/replay": "0.1.1",
     "smol-toml": "^1.9.1"
   }
 }

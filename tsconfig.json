@@ -3,7 +3,9 @@
   "compilerOptions": {
     "noEmit": true,
     "allowImportingTsExtensions": true,
-    "erasableSyntaxOnly": true
+    "erasableSyntaxOnly": true,
+    "customConditions": ["falsum-source"]
   },
-  "include": ["packages/**/*.ts", "scripts/**/*.ts", "corpus/engine1-diffs/manifest.json"]
+  "include": ["packages/**/*.ts", "scripts/**/*.ts", "corpus/engine1-diffs/manifest.json"],
+  "exclude": ["**/dist/**"]
 }

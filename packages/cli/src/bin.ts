@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
 import { failure, type Receipt } from '@falsum/core';
 import { check } from './check.ts';
@@ -11,7 +12,11 @@ interface HookPayload {
   status?: string;
 }
 
-const VERSION = '0.1.0';
+const VERSION: string = (
+  JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+    version: string;
+  }
+).version;
 const USAGE =
   'Usage: falsum check [--base <ref>] [--json] [--no-replay] [--strict]\n' +
   '       falsum hook <claude-code|cursor> [--base <ref>] [--strict]\n' +
