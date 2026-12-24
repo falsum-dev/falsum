@@ -1,0 +1,144 @@
+name: Release to npm (OIDC Trusted Publishing)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git release tag to publish (e.g. v0.1.2)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify & Publish to npm (OIDC + Provenance)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve and validate release tag
+        id: tag
+        env:
+          EVENT_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [[ ! "$EVENT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$EVENT_TAG' (expected SemVer tag like v0.1.2)"
+            exit 1
+          fi
+          echo "tag=$EVENT_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          node -e '
+            const [maj, min, pat] = require("node:child_process")
+              .execFileSync("npm", ["--version"], { encoding: "utf8" })
+              .trim()
+              .split(".")
+              .map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' || npm install -g npm@latest
+          npm --version
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify Tree-sitter WASM, 308-PR corpora, types, build, tests, and npm tarballs
+        run: |
+          npm run verify:env
+          npm run corpus:validate:all
+          npm run typecheck
+          npm run build
+          npm test
+          npm run test:pack
+
+      - name: Verify tag and workspace version lock
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const root = JSON.parse(readFileSync("package.json", "utf8")).version;
+            const expectedTag = "v" + root;
+            if (process.env.RELEASE_TAG !== expectedTag) {
+              console.error(`Tag mismatch: tag=${process.env.RELEASE_TAG}, package.json=${expectedTag}`);
+              process.exit(1);
+            }
+            for (const dir of ["packages/core", "packages/replay", "packages/cli", "packages/falsum"]) {
+              const pkg = JSON.parse(readFileSync(`${dir}/package.json`, "utf8"));
+              if (pkg.version !== root) {
+                console.error(`Version mismatch in ${dir}: ${pkg.version} !== ${root}`);
+                process.exit(1);
+              }
+              for (const [dep, ver] of Object.entries(pkg.dependencies ?? {})) {
+                if (dep.startsWith("@falsum/") && ver !== root) {
+                  console.error(`Internal dep pin mismatch in ${dir}: ${dep}@${ver} !== ${root}`);
+                  process.exit(1);
+                }
+              }
+            }
+            console.log(`OK: Tag ${expectedTag} matches all 4 workspace packages and internal pins.`);
+          '
+
+      - name: Publish 4 packages in topological order with Sigstore provenance
+        run: |
+          set -euo pipefail
+          VER="$(node -p 'require("./package.json").version')"
+          for dir in packages/core packages/replay packages/cli packages/falsum; do
+            NAME="$(node -p "require('./${dir}/package.json').name")"
+            EXISTING="$(npm view "${NAME}@${VER}" version 2>/dev/null || true)"
+            if [ "$EXISTING" = "$VER" ]; then
+              echo "SKIP: ${NAME}@${VER} is already published on registry.npmjs.org"
+              continue
+            fi
+            echo "PUBLISH: ${NAME}@${VER} (${dir})"
+            (cd "$dir" && npm publish --provenance --access public)
+          done
+
+      - name: Verify live packuments on registry.npmjs.org
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const ver = JSON.parse(readFileSync("package.json", "utf8")).version;
+            const pkgs = ["@falsum/core", "@falsum/replay", "@falsum/cli", "falsum"];
+            for (let attempt = 1; attempt <= 20; attempt += 1) {
+              const pending = [];
+              for (const p of pkgs) {
+                const res = await fetch("https://registry.npmjs.org/" + encodeURIComponent(p));
+                if (!res.ok) {
+                  pending.push(`${p} (HTTP ${res.status})`);
+                  continue;
+                }
+                const doc = await res.json();
+                const latest = doc["dist-tags"]?.latest;
+                if (latest !== ver) pending.push(`${p} (latest=${latest ?? "none"})`);
+              }
+              if (!pending.length) {
+                console.log(`OK: All 4 packages live at latest=${ver} on registry.npmjs.org`);
+                process.exit(0);
+              }
+              console.log(`Attempt ${attempt}/20 waiting for npm staged index: ${pending.join(", ")}`);
+              await new Promise((r) => setTimeout(r, 15000));
+            }
+            console.error("Timed out waiting for all 4 packages to appear at latest=" + ver);
+            process.exit(1);
+          '

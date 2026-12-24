@@ -1,6 +1,6 @@
 {
   "name": "@falsum/core",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-I/O AST and diff integrity core for Falsum",
   "homepage": "https://falsum.dev",
   "repository": {

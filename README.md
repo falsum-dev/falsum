@@ -81,7 +81,7 @@ jobs:
           cache: 'npm'
       - run: npm ci
 
-      - uses: falsum-dev/falsum@v0.1.1
+      - uses: falsum-dev/falsum@v0.1.2
 ```
 
 On `pull_request` events, the Action automatically resolves `origin/${{ github.base_ref }}`, reuses your runner's Node `>=22.18` without clobbering `PATH`, emits inline `::error`/`::warning` PR diff annotations, and writes a Markdown Job Summary.
@@ -163,7 +163,7 @@ When a PR intentionally changes an API contract (`403` → `401`) and updates te
 - **GitHub Actions maintainer-label override:** only repository collaborators with Triage+ permissions can apply PR labels:
 
 ```yaml
-      - uses: falsum-dev/falsum@v0.1.1
+      - uses: falsum-dev/falsum@v0.1.2
         env:
           FALSUM_ALLOW_CONTRACT_DRIFT: ${{ contains(github.event.pull_request.labels.*.name, 'allow-contract-drift') && '1' || '0' }}
 ```

@@ -139,6 +139,52 @@ function mount(dir: string, root: string, manifest: string, links: string[]) {
   links.push(dest);
 }
 
+function isPureNpmWorkspaceVersionBump(
+  dir: string,
+  ancestor: string,
+  tip: string,
+  lockfilePath: string,
+): boolean {
+  if (basename(lockfilePath).toLowerCase() !== 'package-lock.json') return false;
+  try {
+    const oldRaw = blobs(dir, ancestor, [lockfilePath]).get(lockfilePath);
+    const newRaw = blobs(dir, tip, [lockfilePath]).get(lockfilePath);
+    if (!oldRaw || !newRaw) return false;
+    const oldDoc = JSON.parse(oldRaw) as Record<string, unknown>;
+    const newDoc = JSON.parse(newRaw) as Record<string, unknown>;
+    if (
+      oldDoc.lockfileVersion !== newDoc.lockfileVersion ||
+      !oldDoc.packages ||
+      !newDoc.packages ||
+      typeof oldDoc.packages !== 'object' ||
+      typeof newDoc.packages !== 'object' ||
+      Array.isArray(oldDoc.packages) ||
+      Array.isArray(newDoc.packages)
+    ) {
+      return false;
+    }
+    const extractExternal = (pkgs: Record<string, unknown>) => {
+      const entries: Array<[string, string]> = [];
+      for (const [k, v] of Object.entries(pkgs)) {
+        if (!k.startsWith('node_modules/') && !k.includes('/node_modules/')) continue;
+        if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+        entries.push([k, JSON.stringify(v)]);
+      }
+      entries.sort((a, b) => a[0].localeCompare(b[0]));
+      return entries;
+    };
+    const oldExt = extractExternal(oldDoc.packages as Record<string, unknown>);
+    const newExt = extractExternal(newDoc.packages as Record<string, unknown>);
+    if (!oldExt || !newExt || oldExt.length === 0 || oldExt.length !== newExt.length) return false;
+    for (let i = 0; i < oldExt.length; i += 1) {
+      if (oldExt[i]![0] !== newExt[i]![0] || oldExt[i]![1] !== newExt[i]![1]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface RestoreInfo {
   lockfileChanged?: string;
 }
@@ -190,7 +236,11 @@ export async function restore(
     base,
     manifests.filter((p) => changed.has(p)),
   );
-  const changedLockfile = touched.find((p) => lockfiles.has(basename(p).toLowerCase()));
+  const changedLockfile = touched.find(
+    (p) =>
+      lockfiles.has(basename(p).toLowerCase()) &&
+      !isPureNpmWorkspaceVersionBump(dir, ancestor, tip, p),
+  );
   if (changedLockfile) return { lockfileChanged: changedLockfile };
   const root = realpathSync(dependencyRoot);
   for (const path of new Set(['package.json', ...manifests, ...restoredManifests]))
