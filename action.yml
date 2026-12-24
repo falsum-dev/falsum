@@ -78,14 +78,12 @@ runs:
         FALSUM_JSON: ${{ inputs.json }}
         FALSUM_FORMAT: ${{ inputs.format }}
       run: |
-        if [ -z "$FALSUM_BASE" ]; then
-          if [ -n "$GITHUB_BASE_REF" ]; then
-            FALSUM_BASE="origin/$GITHUB_BASE_REF"
-          else
-            FALSUM_BASE="origin/main"
-          fi
+        ARGS=(check)
+        if [ -n "$FALSUM_BASE" ]; then
+          ARGS+=(--base "$FALSUM_BASE")
+        elif [ -n "$GITHUB_BASE_REF" ]; then
+          ARGS+=(--base "origin/$GITHUB_BASE_REF")
         fi
-        ARGS=(check --base "$FALSUM_BASE")
         if [ "$FALSUM_STRICT" = "true" ]; then ARGS+=(--strict); fi
         if [ "$FALSUM_NO_REPLAY" = "true" ]; then ARGS+=(--no-replay); fi
         if [ "$FALSUM_JSON" = "true" ]; then

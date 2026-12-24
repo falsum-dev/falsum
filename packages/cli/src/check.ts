@@ -139,14 +139,19 @@ export interface CheckOptions {
   noReplay?: boolean;
   hook?: boolean;
   strict?: boolean;
+  allowContractDrift?: boolean;
 }
 
 export async function check(
   { cwd, ancestor, tip, dependencyRoot = cwd }: Revision,
   options: boolean | CheckOptions = false,
 ): Promise<Receipt> {
-  const { noReplay = false, hook = false, strict = false } =
-    typeof options === 'boolean' ? { noReplay: options } : options;
+  const {
+    noReplay = false,
+    hook = false,
+    strict = false,
+    allowContractDrift = false,
+  } = typeof options === 'boolean' ? { noReplay: options } : options;
   const basePaths = paths(cwd, ancestor);
   const config = '.falsum.toml';
   const pinned = policy(
@@ -220,7 +225,7 @@ export async function check(
     block: pinned.block,
   });
   if (result.verdict !== 'PASS' || noReplay || !pinned.replay) return result;
-  if (hook && !hasReplayRelevantChanges(allChanges)) {
+  if ((hook || allChanges.length > 0) && !hasReplayRelevantChanges(allChanges)) {
     result.replay = { verdict: 'SKIPPED', reason: 'No code or config changes to replay' };
     return result;
   }
@@ -237,6 +242,8 @@ export async function check(
   if (outcome.verdict === 'INFRA_ERROR') {
     result.verdict = 'INFRA_ERROR';
     result.errors.push(outcome.reason);
-  } else if (outcome.verdict === 'CONTRACT_DRIFT') result.verdict = 'BLOCK';
+  } else if (outcome.verdict === 'CONTRACT_DRIFT' && !allowContractDrift) {
+    result.verdict = 'BLOCK';
+  }
   return result;
 }

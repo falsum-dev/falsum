@@ -60,19 +60,55 @@ function commitSnapshot(tempGitDir: string, tree: string, parent: string, label:
   ]).trim();
 }
 
+export interface RevisionMeta {
+  cwd: string;
+  base: string;
+  dirtyTree: boolean;
+}
+
+function hasCommit(cwd: string, ref: string): boolean {
+  try {
+    git(cwd, ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}']);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultBase(cwd: string): string {
+  try {
+    const sym = git(cwd, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).trim();
+    if (sym && hasCommit(cwd, sym)) return sym;
+  } catch {
+    // origin/HEAD not configured; fall through to standard branch refs
+  }
+  for (const candidate of ['origin/main', 'main', 'origin/master', 'master']) {
+    if (hasCommit(cwd, candidate)) return candidate;
+  }
+  throw new Error(
+    'Could not determine default base branch (tried origin/HEAD, origin/main, main, origin/master, master). Pass --base <ref>.',
+  );
+}
+
+export function hasDirtyWorkingTree(cwd: string): boolean {
+  return Boolean(
+    git(cwd, ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal']),
+  );
+}
+
 export async function withRevisions<T>(
-  base: string,
-  hook: boolean,
+  base: string | undefined,
+  includeDirty: boolean,
   startCwd: string,
-  run: (revisions: Revision[]) => Promise<T>,
+  run: (revisions: Revision[], meta: RevisionMeta) => Promise<T>,
 ): Promise<T> {
   const cwd = git(startCwd, ['rev-parse', '--show-toplevel']).trimEnd();
-  const refs = revisions(cwd, base);
-  if (
-    !hook ||
-    !git(cwd, ['--no-optional-locks', 'status', '--porcelain', '-z', '--untracked-files=normal'])
-  ) {
-    return run([{ cwd, dependencyRoot: cwd, ...refs }]);
+  const resolvedBase = base ?? resolveDefaultBase(cwd);
+  const refs = revisions(cwd, resolvedBase);
+  const dirtyTree = hasDirtyWorkingTree(cwd);
+  const meta: RevisionMeta = { cwd, base: resolvedBase, dirtyTree };
+  if (!includeDirty || !dirtyTree) {
+    return run([{ cwd, dependencyRoot: cwd, ...refs }], meta);
   }
   if (git(cwd, ['ls-files', '-u', '-z'])) throw new Error('Unresolved index conflicts');
 
@@ -148,17 +184,17 @@ export async function withRevisions<T>(
       addSnapshot(stagedTree, 'Hook staged-index snapshot');
     }
 
-    return await run(snapshots);
+    return await run(snapshots, meta);
   } finally {
     rmSync(temp, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 }
 
 export async function withRevision<T>(
-  base: string,
-  hook: boolean,
+  base: string | undefined,
+  includeDirty: boolean,
   run: (revision: Revision) => Promise<T>,
   startCwd = process.cwd(),
 ): Promise<T> {
-  return withRevisions(base, hook, startCwd, (list) => run(list[0]!));
+  return withRevisions(base, includeDirty, startCwd, (list) => run(list[0]!));
 }

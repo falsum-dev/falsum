@@ -6,35 +6,38 @@ Deterministic, zero-LLM test-integrity and anti-reward-hacking gate for AI-autho
 - **Repository (Apache-2.0):** https://github.com/falsum-dev/falsum
 - **Live Canary PRs:** https://github.com/falsum-dev/falsum-canary
 
-## Quickstart (`Node.js >= 24`, `Git >= 2.38`)
+## Quickstart (`Node.js >= 22.12`, `Git >= 2.38`)
 
 ```sh
-# Check current branch against origin/main (Layer 1 AST + Layer 2 Base-Test Replay)
-npx falsum check --base origin/main
+# Check current branch (auto-resolves origin/HEAD -> origin/main -> main -> origin/master -> master)
+npx falsum check
 
-# Emit falsum.receipt.v1 JSON
+# Include uncommitted working-tree edits before committing
+npx falsum check --dirty
+
+# Emit GitHub Actions annotations + Job Summary or falsum.receipt.v1 JSON
+npx falsum check --base origin/main --format github
 npx falsum check --base origin/main --json
 
 # Static AST & merge-base config gate only (zero PR code execution)
-npx falsum check --base origin/main --no-replay
+npx falsum check --no-replay
 
-# Promote all 9 static rules to blocking severity
-npx falsum check --base origin/main --strict
+# Safely wire Claude Code, Cursor, and/or GitHub Actions
+npx falsum init --all --dry-run
+npx falsum init --all
 ```
 
 ## Coding-Agent Hooks
 
-Install once (`npm install -g falsum` or `npm install --save-dev falsum`) and wire into:
+Run `npx falsum init --claude --cursor` (or install globally via `npm install -g falsum` for zero hook startup latency):
 
-- **Claude Code Stop hook (`.claude/settings.json`):** `falsum hook claude-code --base origin/main` — [guide](https://falsum.dev/docs/claude-code-hook)
-- **Cursor stop hook (`.cursor/hooks.json`):** `falsum hook cursor --base origin/main` — [guide](https://falsum.dev/docs/cursor-hook)
+- **Claude Code Stop hook (`.claude/settings.json`):** `falsum hook claude-code` — [guide](https://falsum.dev/docs/claude-code-hook)
+- **Cursor stop hook (`.cursor/hooks.json`):** `falsum hook cursor` — [guide](https://falsum.dev/docs/cursor-hook)
 
 ## GitHub Action
 
 ```yaml
 - uses: falsum-dev/falsum@v0.1.1
-  with:
-    base: origin/${{ github.base_ref }}
 ```
 
 ## Exit Codes

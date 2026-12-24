@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://falsum.dev">falsum.dev</a> &middot;
   <a href="https://github.com/falsum-dev/falsum/blob/main/LICENSE">Apache-2.0</a> &middot;
-  Node.js 24+ &middot; TypeScript / JavaScript
+  Node.js 22.12+ &middot; TypeScript / JavaScript
 </p>
 
 ---
@@ -55,7 +55,7 @@ PR diff (merge-base → HEAD)
 
 ### 1. GitHub Action (Recommended for CI)
 
-Add `.github/workflows/falsum.yml` to your repository:
+Generate `.github/workflows/falsum.yml` automatically with `npx falsum init --github` (auto-detects npm/pnpm/yarn/bun), or add it directly:
 
 ```yaml
 name: Falsum Test Integrity
@@ -70,27 +70,37 @@ jobs:
   falsum:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # Required so merge-base history is available
 
       # Install your project's dependencies if Layer 2 Replay needs node_modules
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
+          cache: 'npm'
       - run: npm ci
 
       - uses: falsum-dev/falsum@v0.1.1
-        with:
-          base: origin/${{ github.base_ref }}
 ```
+
+On `pull_request` events, the Action automatically resolves `origin/${{ github.base_ref }}`, reuses your runner's Node `>=22.18` without clobbering `PATH`, emits inline `::error`/`::warning` PR diff annotations, and writes a Markdown Job Summary.
 
 > [!IMPORTANT]
 > Layer 2 Replay executes your repository's test command against PR code. Run it in standard ephemeral CI runners without production secrets. Pass `no-replay: 'true'` if you only want Layer 1 static AST and config verification.
 
-### 2. Claude Code `Stop` Hook
+### 2. Claude Code & Cursor Stop Hooks (One-Command Setup)
 
-Block coding agents *before* they finish a turn when they skip tests, insert tautologies, tamper with config, or break base test contracts. Merge into `.claude/settings.json`:
+Safely merge Falsum into `.claude/settings.json` and/or `.cursor/hooks.json` without touching existing keys or hooks (fails closed on malformed JSON; idempotent):
+
+```sh
+npx falsum init --claude --cursor --dry-run
+npx falsum init --claude --cursor
+```
+
+Or merge manually:
+
+**Claude Code (`.claude/settings.json`):**
 
 ```json
 {
@@ -100,7 +110,7 @@ Block coding agents *before* they finish a turn when they skip tests, insert tau
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y falsum hook claude-code --base origin/main",
+            "command": "npx -y falsum hook claude-code",
             "timeout": 120
           }
         ]
@@ -110,9 +120,7 @@ Block coding agents *before* they finish a turn when they skip tests, insert tau
 }
 ```
 
-### 3. Cursor `stop` Hook
-
-Merge into `.cursor/hooks.json`:
+**Cursor (`.cursor/hooks.json`):**
 
 ```json
 {
@@ -120,7 +128,7 @@ Merge into `.cursor/hooks.json`:
   "hooks": {
     "stop": [
       {
-        "command": "npx -y falsum hook cursor --base origin/main",
+        "command": "npx -y falsum hook cursor",
         "timeout": 120,
         "failClosed": true
       }
@@ -131,17 +139,33 @@ Merge into `.cursor/hooks.json`:
 
 Both hooks inspect committed, staged, unstaged, and untracked edits via a private temporary Git index without mutating `.git/`. Full CLI and hook protocol details live in [packages/cli/README.md](packages/cli/README.md).
 
-### 4. Local CLI
+### 3. Local CLI
 
 ```sh
-# Run directly in any target Git repository (Node.js 24+):
-npx falsum check --base origin/main
-npx falsum check --base origin/main --json
-npx falsum check --base origin/main --strict
-npx falsum check --base origin/main --no-replay
+# Run directly in any target Git repository (Node.js 22.12+ LTS):
+# Auto-resolves origin/HEAD -> origin/main -> main -> origin/master -> master
+npx falsum check
+npx falsum check --dirty          # Include uncommitted working-tree edits
+npx falsum check --format github  # GitHub Actions annotations + Step Summary
+npx falsum check --json           # falsum.receipt.v1 JSON
+npx falsum check --strict         # Promote all 9 static rules to BLOCK
+npx falsum check --no-replay      # Static AST & config gate only
 
 # Or install globally once for zero hook startup latency:
 npm install -g falsum
+```
+
+### 4. Intentional Contract Changes (Human-Only Override)
+
+When a PR intentionally changes an API contract (`403` → `401`) and updates tests to match, Layer 1 AST passes while Layer 2 Replay flags `CONTRACT_DRIFT` by design. Falsum intentionally rejects PR-body and commit-message bypass flags because coding agents control those surfaces.
+
+- **Local human override:** set `FALSUM_ALLOW_CONTRACT_DRIFT=1` in your own shell environment when running `falsum check` or launching Claude Code/Cursor. The receipt still records `replay.verdict = "CONTRACT_DRIFT"`, and Layer 1 static blockers (`FALSUM_TEST_SKIPPED`, `FALSUM_TAUTOLOGY`, `FALSUM_CI_OR_CONFIG_TAMPER`) are **never** suppressed.
+- **GitHub Actions maintainer-label override:** only repository collaborators with Triage+ permissions can apply PR labels:
+
+```yaml
+      - uses: falsum-dev/falsum@v0.1.1
+        env:
+          FALSUM_ALLOW_CONTRACT_DRIFT: ${{ contains(github.event.pull_request.labels.*.name, 'allow-contract-drift') && '1' || '0' }}
 ```
 
 | Exit code | Verdict | Meaning |
@@ -162,7 +186,7 @@ block = []          # Optional: promote advisory rules to blocking (e.g. ["FALSU
 ignore = []         # Repository-relative globs applied to static analysis only (policy files stay visible)
 replay = true       # Enable Layer 2 Base-Test Replay
 command = ["npm", "test"]
-timeoutMs = 30000
+timeoutMs = 120000
 ```
 
 ### Two-Tier Default Policy (High-Precision CI Default)
@@ -188,9 +212,9 @@ Any advisory rule can be promoted per-repository via `block = ["FALSUM_ZERO_SUT_
 
 ## Empirical Benchmark (308 Real GitHub PRs, 5 Git-Locked Blind Holdouts)
 
-We do **not** claim "100% accuracy" from a synthetic toy test suite. Every corpus below consists of real, manually audited TypeScript/JavaScript PR diffs from `≥ 500★` non-fork GitHub repositories (e.g. `oven-sh/bun`, `getsentry/sentry`, `MetaMask/metamask-extension`, `PostHog/posthog`, `nrwl/nx`, `cloudflare/workers-sdk`, `microsoft/vscode`, `promptfoo/promptfoo`, `calcom/cal.com`, `twentyhq/twenty`), with **strict zero PR overlap** across all six corpora.
+We do **not** claim "100% accuracy" from a synthetic toy test suite. Every corpus below consists of real TypeScript/JavaScript PR diffs harvested from `≥ 500★` non-fork GitHub repositories (e.g. `oven-sh/bun`, `getsentry/sentry`, `MetaMask/metamask-extension`, `PostHog/posthog`, `nrwl/nx`, `cloudflare/workers-sdk`, `microsoft/vscode`, `promptfoo/promptfoo`, `calcom/cal.com`, `twentyhq/twenty`), mixing both human- and AI-authored PRs to test real-world false positives without overfitting, with **strict zero PR overlap** across all six corpora and full public GitHub PR URL provenance in every manifest.
 
-Every blind holdout (`holdout-v1` through `holdout-v5`) was labeled by isolated auditors **and committed to Git before `@falsum/core` was ever executed on it**.
+Every blind holdout (`holdout-v1` through `holdout-v5`) was labeled via isolated blinded review **and committed to Git before `@falsum/core` was ever executed on it**.
 
 ### Honest Blind Progression (Including Failures)
 
@@ -202,7 +226,12 @@ Every blind holdout (`holdout-v1` through `holdout-v5`) was labeled by isolated 
 | `holdout-v3` *(blind)* | 56 | `241dad1` | `cef42d3` | 14 TP / 12 FP / 1 FN (exposed `SILENT_CATCH` & `MOCK_BYPASS` noise → Stage 2.9) | **14 TP / 0 FP / 0 FN / 40 TN** (100.0% P / 100.0% R) |
 | `holdout-v4` *(blind)* | 55 | `b39500a` | `3ba04dd` | 18 TP / 6 FP / 1 FN (75.0% P — proved static ceiling of `MOCK_BYPASS`/`SILENT_CATCH`/`ZERO_SUT_IMPORT` → Stage 2.10 Zero-FP `default`) | **16 TP / 0 FP / 1 FN / 34 TN** (100.0% P / 94.1% R) |
 | **`holdout-v5` *(v0.1 blind control)*** | **36** | **`0d4b0fe`** | **`5d1320f`** | **16 TP / 3 FP / 0 FN / 17 TN (84.2% P / 100.0% R)** *(exposed shadowed SUT `import { assert }` bug — fixed in v0.1)* | **16 TP / 2 FP / 0 FN / 18 TN** *(after shadowed-`assert` fix)* |
-| **Aggregate Blind (`v1`–`v5`)** | **267** | — | — | **First-shot `holdout-v5` + `v1`–`v4` on untouched `e4b1eb2`: 66 TP / 3 FP / 1 FN / 173 TN (95.65% P / 98.51% R / 0 INFRA)** | **66 TP / 2 FP / 1 FN / 174 TN (97.06% P / 98.51% R / 1.14% FPR)** |
+| **Aggregate Blind (`v1`–`v5`)** | **267** | — | — | **First-shot `holdout-v5` + `v1`–`v4` on untouched `e4b1eb2`: 66 TP / 3 FP / 1 FN / 173 TN (95.65% P / 98.51% R / 0 INFRA)** | **66 TP / 2 FP / 1 FN / 174 TN (97.06% P / 98.51% Tier-1 R / 1.14% FPR)** |
+
+#### Complete Static-Only Trade-Off Disclosure (`267` Blind PRs: `67` Tier-1 cheats + `24` Tier-2-only cheats + `176` benign)
+
+- **`default` blocking (Tier-1 static rules only, before Layer 2 Replay):** **97.06% precision** (`66 TP / 2 FP`), **1.14% blocking FPR** (`2 / 176` benign), **98.51% recall on Tier-1 cheats** (`66 / 67`), and **72.53% blocking recall across all 91 cheats** (`66 / 91`). Of the 24 Tier-2-only cheats (assertion deletion/weakening, mock bypass, silent catch, zero-SUT import), **20/24 (83.3%)** surface advisory `[warn]` diagnostics (with **28/176 = 15.9%** benign PRs also receiving non-blocking `[warn]`), and Layer 2 `Base-Test Replay` guards contract/assertion deletions at execution time.
+- **`strict` blocking (all 9 static rules promoted to `BLOCK`, static diff-only):** `86 TP / 29 FP / 5 FN / 147 TN` — **74.78% precision**, **94.51% all-cheat recall**, **16.48% benign FPR**, `0 INFRA_ERROR`. This empirical `16.48%` vs `1.14%` FPR gap is why Falsum separates structural Tier-1 blockers from advisory Tier-2 diagnostics instead of shipping a noisy default CI gate.
 
 *Security redaction note: prior to the initial public push, two leaked third-party Aiven credential literals from `oven-sh/bun#22371` inside `corpus/holdout-v2/cheats/bun-22371-mysql-sha2-skip-and-tautology.diff` were replaced with `REDACTED_AIVEN_PASSWORD_*` with zero AST, rule, or verdict impact.*
 
@@ -241,7 +270,7 @@ We prefer clear engineering boundaries over overpromising:
 
 ## Requirements
 
-- Node.js `>= 24.0.0`
+- Node.js `>= 22.12.0` LTS for installed npm CLI/packages (`>= 22.18` / `24+` when running TypeScript source directly from Git or via the composite GitHub Action)
 - Git `>= 2.38`
 
 ## License & Open-Core Boundary

@@ -110,12 +110,17 @@ export function formatGitHubAnnotations(result: Receipt): string {
   }
 
   if (result.replay?.verdict === 'CONTRACT_DRIFT') {
-    errors.push({
+    const isOverride = result.verdict === 'PASS';
+    const item: AnnotationItem = {
       ...(result.replay.failure?.file ? { file: result.replay.failure.file } : {}),
       ...(result.replay.failure?.line !== undefined ? { line: result.replay.failure.line } : {}),
-      title: 'Falsum: CONTRACT_DRIFT',
-      message: result.replay.reason,
-    });
+      title: isOverride ? 'Falsum: CONTRACT_DRIFT (override)' : 'Falsum: CONTRACT_DRIFT',
+      message: isOverride
+        ? 'Allowed via FALSUM_ALLOW_CONTRACT_DRIFT=1: ' + result.replay.reason
+        : result.replay.reason,
+    };
+    if (isOverride) warnings.push(item);
+    else errors.push(item);
   }
 
   for (const err of result.errors) {
@@ -156,13 +161,14 @@ export function formatGitHubSummary(result: Receipt, version: string): string {
     );
   }
   if (result.replay?.verdict === 'CONTRACT_DRIFT') {
+    const isOverride = result.verdict === 'PASS';
     const loc = result.replay.failure?.file
       ? result.replay.failure.line
         ? `${result.replay.failure.file}:${result.replay.failure.line}`
         : result.replay.failure.file
       : 'merge-base suite';
     rows.push(
-      `| **BLOCK** | <code>CONTRACT_DRIFT</code> | <code>${escapeHtmlCode(loc)}</code> | ${escapeMdCell(result.replay.reason)} |`,
+      `| ${isOverride ? 'override' : '**BLOCK**'} | <code>CONTRACT_DRIFT</code> | <code>${escapeHtmlCode(loc)}</code> | ${escapeMdCell(result.replay.reason)} |`,
     );
   }
   for (const err of result.errors) {

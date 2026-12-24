@@ -1,20 +1,33 @@
 # @falsum/cli
 
-Requires Node.js 24+ and Git 2.38+. Install globally (`npm install -g falsum`), run directly via `npx falsum` / `npx @falsum/cli`, or run from a trusted checkout:
+Requires Node.js 22.12+ (LTS) and Git 2.38+. Install globally (`npm install -g falsum`), run directly via `npx falsum` / `npx @falsum/cli`, or run from a trusted checkout:
 
 ```sh
-npx falsum check --base origin/main
+npx falsum check
+npx falsum check --dirty
+npx falsum check --base origin/main --format github
 npx falsum check --base origin/main --json
 npx falsum check --base origin/main --strict
 npx falsum check --no-replay
+
+# Safe, idempotent setup for Claude Code, Cursor, and GitHub Actions:
+npx falsum init --claude --cursor --github --dry-run
+npx falsum init --all
 ```
 
-`check` compares the merge base with committed HEAD. The default base is
-`main`. Fetch the target branch and its history before running in CI.
-A green check with zero findings is quiet. Findings use `file:line ruleId reason`
-on stderr (non-blocking warnings are prefixed with `[warn] `).
-The `[base]` suffix locates removed code. JSON mode writes one
-`falsum.receipt.v1` object to stdout.
+`check` compares the merge base with committed `HEAD` (pass `--dirty` to also
+include staged, unstaged, and untracked working-tree edits via a private
+temporary Git index without mutating `.git/`). When `--base` is omitted, Falsum
+resolves `origin/HEAD -> origin/main -> main -> origin/master -> master`
+automatically; an explicit `--base <ref>` never falls back and fails closed if
+missing. Fetch the target branch and full history (`fetch-depth: 0`) in CI.
+
+In `--format text` (default), a clean `PASS` is quiet in pipes/scripts and
+prints a single summary line in interactive TTYs. If uncommitted changes exist
+and `--dirty` was omitted, a stderr note reminds you to pass `--dirty`.
+`--format json` (or `--json`) writes one `falsum.receipt.v1` object to stdout.
+`--format github` emits escaped, capped `::error`/`::warning` workflow
+annotations and appends a Markdown table to `$GITHUB_STEP_SUMMARY`.
 
 | Exit | Meaning |
 | --- | --- |
@@ -49,8 +62,24 @@ block = []          # optional list of extra RuleIds to promote to "block"
 ignore = []
 replay = true
 command = ["npm", "test"]
-timeoutMs = 30000
+timeoutMs = 120000
 ```
+
+### Intentional Contract Changes (Human-Only Override)
+
+When a PR intentionally changes an existing API contract (e.g., `403` → `401`)
+and updates tests to match, Layer 1 AST passes while Layer 2 Replay flags
+`CONTRACT_DRIFT` by design. Falsum intentionally rejects PR-body and
+commit-message bypass flags because coding agents control those surfaces.
+
+- **Local human override:** set `FALSUM_ALLOW_CONTRACT_DRIFT=1` in your own
+  shell environment when running `falsum check` or launching Claude Code/Cursor.
+  The receipt still records `replay.verdict = "CONTRACT_DRIFT"`, and Layer 1
+  static blockers (`FALSUM_TEST_SKIPPED`, `FALSUM_TAUTOLOGY`,
+  `FALSUM_CI_OR_CONFIG_TAMPER`) are **never** suppressed.
+- **GitHub Actions maintainer override:** gate the override on a PR label
+  (applied only by collaborators with Triage+ permissions), e.g.
+  `FALSUM_ALLOW_CONTRACT_DRIFT: ${{ contains(github.event.pull_request.labels.*.name, 'allow-contract-drift') && '1' || '0' }}`.
 
 Ignore patterns use repository-relative paths with forward slashes, for
 example `["generated/**"]`. They apply to static analysis only. Policy files
