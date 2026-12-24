@@ -26,12 +26,13 @@ import {
   tryContainsAssertion,
   type Assertion,
 } from './assertions.ts';
-import { classify, isSource } from './diff.ts';
+import { classify, isSource, type Side } from './diff.ts';
 import { severityFor, type Finding, type RuleId } from './receipt.ts';
 
 export interface Case {
   u: Unit;
   title: string;
+  suitePath: string;
   node: Node;
   callback?: Node;
   rows: number;
@@ -266,6 +267,53 @@ function isBuildArtifactPath(raw: string): boolean {
   return ['.js', '.mjs', '.cjs', '.css', '.d.ts', '.d.mts', '.d.cts'].some((ext) =>
     norm.endsWith(ext),
   );
+}
+
+function isDynamicBuiltArtifactPath(raw: string): boolean {
+  const norm = raw.replaceAll('\\', '/').toLowerCase();
+  const buildDirs = [
+    'dist/',
+    'build/',
+    '.netlify/',
+    '.vercel/',
+    '.output/',
+    '.next/',
+    '.svelte-kit/',
+  ];
+  const inDir = buildDirs.some(
+    (d) =>
+      norm.startsWith(d) ||
+      norm.startsWith('./' + d) ||
+      norm.startsWith('../' + d) ||
+      norm.includes('/' + d),
+  );
+  if (!inDir) return false;
+  return ['.js', '.mjs', '.cjs'].some((ext) => norm.endsWith(ext));
+}
+
+function dynamicImportsBuiltArtifact(root: Node, calls: Node[], hasStrictCheck: boolean): boolean {
+  if (!hasStrictCheck) return false;
+  for (const c of calls) {
+    const fn = field(c, 'function');
+    if (fn?.type !== 'import') continue;
+    const arg = args(c)[0];
+    if (!arg) continue;
+    const candidates = resolveStaticStringsInNode(root, arg);
+    for (const id of [
+      ...(arg.type === 'identifier' ? [arg] : []),
+      ...descendants(arg, 'identifier'),
+    ]) {
+      const decl = descendants(root, 'variable_declarator').find(
+        (n) => n.startIndex < arg.startIndex && field(n, 'name')?.text === id.text,
+      );
+      const val = decl && unwrap(field(decl, 'value'));
+      if (val && (val.type === 'new_expression' || val.type === 'call_expression')) {
+        for (const s of descendants(val, 'string')) candidates.push(literal(s));
+      }
+    }
+    if (candidates.some(isDynamicBuiltArtifactPath)) return true;
+  }
+  return false;
 }
 
 function resolveStaticStringsInNode(root: Node, expr: Node): string[] {
@@ -1380,9 +1428,14 @@ function testDeclarations(
       .filter((b) => b.kind === 'suite')
       .reduce((acc, b) => acc * b.rows, 1);
     const suiteFromTable = enclosingBlocks.some((b) => b.kind === 'suite' && b.fromTable);
+    const suitePath = enclosingBlocks
+      .filter((b) => b.kind === 'suite' && b.title)
+      .map((b) => b.title)
+      .join(' > ');
     cases.push({
       u,
       title: titleText,
+      suitePath,
       node: c,
       ...(callback ? { callback } : {}),
       rows: ownRows * suiteRows,
@@ -1404,6 +1457,9 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
   const prod = new Set<string>();
   const assertMapsByFile = new Map<string, Map<string, string>>();
   const importsByFile = new Map<string, Map<string, Map<string, string>>>();
+  const importsByModule = new Map<string, Map<string, Map<string, string>>>();
+  const pathByModule = new Map<string, string>();
+  const runtimeIdsByModule = new Map<string, Set<string> | undefined>();
   const wrappersByFile = new Map<string, Map<string, string[]>>();
   const mockedByFile = new Map<string, Set<string>>();
 
@@ -1429,6 +1485,31 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
       if (!existing) {
         existing = new Map<string, string>();
         mergedImp.set(spec, existing);
+      }
+      for (const [localName, orig] of bindings) existing.set(localName, orig);
+    }
+
+    const mkeyForImp = moduleKey(u.path);
+    const sideModKey = u.side + ':' + mkeyForImp;
+    pathByModule.set(sideModKey, u.path);
+    if (!runtimeIdsByModule.has(sideModKey)) {
+      runtimeIdsByModule.set(sideModKey, u.complete ? runtimeValueIdentifiers(root) : undefined);
+    } else if (u.complete) {
+      const prevIds = runtimeIdsByModule.get(sideModKey);
+      if (prevIds) {
+        for (const id of runtimeValueIdentifiers(root)) prevIds.add(id);
+      }
+    }
+    let mergedModImp = importsByModule.get(sideModKey);
+    if (!mergedModImp) {
+      mergedModImp = new Map<string, Map<string, string>>();
+      importsByModule.set(sideModKey, mergedModImp);
+    }
+    for (const [spec, bindings] of imp) {
+      let existing = mergedModImp.get(spec);
+      if (!existing) {
+        existing = new Map<string, string>();
+        mergedModImp.set(spec, existing);
       }
       for (const [localName, orig] of bindings) existing.set(localName, orig);
     }
@@ -1474,6 +1555,54 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
       }
     }
   }
+
+  const sutModuleMemo = new Map<string, boolean>();
+  const moduleHasRuntimeSut = (side: Side, mkey: string, visiting = new Set<string>()): boolean => {
+    const sk = side + ':' + mkey;
+    const cached = sutModuleMemo.get(sk);
+    if (cached !== undefined) return cached;
+    if (visiting.has(sk)) return false;
+    visiting.add(sk);
+    const modImports = importsByModule.get(sk);
+    const modPath = pathByModule.get(sk);
+    if (!modImports || !modPath) {
+      visiting.delete(sk);
+      return false;
+    }
+    const modRuntimeIds = runtimeIdsByModule.get(sk);
+    let result = false;
+    for (const [spec, bindings] of modImports) {
+      const hasUse =
+        !modRuntimeIds ||
+        bindings.size === 0 ||
+        [...bindings.keys()].some((localName) => modRuntimeIds.has(localName));
+      if (!hasUse) continue;
+      const targetKey = resolveLocal(modPath, spec);
+      if (targetKey) {
+        const targetSideKey = side + ':' + targetKey;
+        const targetExported = helpers.get(targetSideKey);
+        const targetAllHelpers =
+          helperEligible.has(targetSideKey) &&
+          bindings.size > 0 &&
+          [...bindings].every(([, orig]) => targetExported?.has(orig));
+        if (targetAllHelpers) continue;
+        if (classify(targetKey + '.ts') === 'prod') {
+          result = true;
+          break;
+        }
+        if (moduleHasRuntimeSut(side, targetKey, visiting)) {
+          result = true;
+          break;
+        }
+      } else if (!isTestFrameworkOrStdlib(spec)) {
+        result = true;
+        break;
+      }
+    }
+    visiting.delete(sk);
+    if (!visiting.size) sutModuleMemo.set(sk, result);
+    return result;
+  };
 
   const history: SkipHistory = {
     oldSkippedTitles: new Map(),
@@ -1533,10 +1662,15 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
           [...bindings].every(([, orig]) => exported?.has(orig));
         const keyStem = key.split('/').at(-1)?.toLowerCase() ?? '';
         const isCollabModule = COLLABORATOR_MODULES.has(keyStem);
-        if (hasRuntimeUse && classify(key + '.ts') === 'prod' && !allBindingsAreHelpers) {
-          sut = true;
-          if (bindings.size > 0 && !isCollabModule) {
-            importedLocalProdKeys.add(key);
+        if (hasRuntimeUse && !allBindingsAreHelpers) {
+          if (classify(key + '.ts') === 'prod') {
+            sut = true;
+            if (bindings.size > 0 && !isCollabModule) {
+              importedLocalProdKeys.add(key);
+            }
+          } else if (!hasMatchingKey(mockedKeys, key) && moduleHasRuntimeSut(u.side, key)) {
+            // Local test harness (e.g. `../test-utils.ts`) that transitively imports a real runtime SUT
+            sut = true;
           }
         }
         if (isEligibleHelper || classify(key + '.ts') === 'test') {
@@ -1556,6 +1690,7 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
     const outer: Case = {
       u,
       title: '',
+      suitePath: '',
       node: root,
       rows: 1,
       fromTable: false,
@@ -1824,7 +1959,8 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
         !onlyTodoStubs &&
         (testFile || cases.length || outer.checks.length) &&
         !executesLocalModule(root, u.path, calls, imports) &&
-        !readsBuildArtifact(root, calls, imports, hasStrictCheck)
+        !readsBuildArtifact(root, calls, imports, hasStrictCheck) &&
+        !dynamicImportsBuiltArtifact(root, calls, hasStrictCheck)
       ) {
         findings.push(
           finding(u, root, 'FALSUM_ZERO_SUT_IMPORT', 'New test imports no project implementation'),

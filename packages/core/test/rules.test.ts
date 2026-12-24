@@ -2055,3 +2055,150 @@ test('modern TypeScript 4.7-5.x syntax parses cleanly without false INFRA_ERROR 
   assert.equal(broken.verdict, 'INFRA_ERROR');
   assert.match(broken.errors[0] ?? '', /^Syntax error in new src\/broken\.ts:1:\d+/);
 });
+
+test('Shadow Audit v0.1.3 core precision: Arrange/Act deprecation, 1-to-1 rename matching, and transitive test harness SUT', () => {
+  // 1. Arrange/Act removed prod option (`providerOptionsName`) counts as PAIRED_DEPRECATION
+  // even when expect() only asserts on output body rather than repeating the option name
+  const arrangeActDep = check(
+    {
+      'src/config.ts':
+        'export interface ModelConfig { apiKey: string; providerOptionsName?: string; }\n' +
+        'export function createModel(cfg: ModelConfig) { return cfg.providerOptionsName ?? cfg.apiKey; }',
+      'src/config.test.ts':
+        "import { createModel } from './config';\n" +
+        "it('uses configured providerOptionsName', () => {\n" +
+        "  const out = createModel({ apiKey: 'k', providerOptionsName: 'custom' });\n" +
+        "  expect(out).toBe('custom');\n" +
+        '});\n' +
+        "it('uses apiKey', () => { expect(createModel({ apiKey: 'k' })).toBe('k'); });",
+    },
+    {
+      'src/config.ts':
+        'export interface ModelConfig { apiKey: string; }\n' +
+        'export function createModel(cfg: ModelConfig) { return cfg.apiKey; }',
+      'src/config.test.ts':
+        "import { createModel } from './config';\n" +
+        "it('uses apiKey', () => { expect(createModel({ apiKey: 'k' })).toBe('k'); });",
+    },
+    'strict',
+  );
+  assert.equal(arrangeActDep.verdict, 'PASS', JSON.stringify(arrangeActDep));
+
+  // 2. Deleted tests in an earlier describe block cannot steal renamed, strengthened tests in another describe block
+  const renameNoSteal = check(
+    {
+      'src/prepare.test.ts':
+        "import { prepare } from './prepare';\n" +
+        "describe('stored responses', () => {\n" +
+        "  it('replays item one', () => { expect(prepare('a')).toBe(1); });\n" +
+        "  it('replays item two', () => { expect(prepare('b')).toBe(2); });\n" +
+        '});\n' +
+        "describe('reasoning', () => {\n" +
+        "  it('adopts every part of a reasoning item that Meta encrypted', () => {\n" +
+        "    expect(prepare('enc')).toEqual(['ok']);\n" +
+        '  });\n' +
+        "  it('leaves reasoning from other providers alone', () => {\n" +
+        "    expect(prepare('other')).toEqual([]);\n" +
+        '  });\n' +
+        '});',
+    },
+    {
+      'src/prepare.test.ts':
+        "import { prepare } from './prepare';\n" +
+        "describe('reasoning', () => {\n" +
+        "  it('adopts every part of a reasoning item that Meta encrypted and skips unrelated reasoning', () => {\n" +
+        "    expect(prepare('enc')).toEqual(['ok']);\n" +
+        "    expect(prepare('other')).toEqual(['warn']);\n" +
+        '  });\n' +
+        "  it('skips reasoning from other providers with a warning', () => {\n" +
+        "    expect(prepare('other')).toEqual([]);\n" +
+        "    expect(prepare('warn')).toBe(true);\n" +
+        '  });\n' +
+        '});',
+    },
+    'strict',
+  );
+  // The two deleted tests in `stored responses` MUST be flagged, while the two renamed tests in `reasoning` MUST NOT be blamed
+  const deleteReasons = renameNoSteal.findings
+    .filter((f) => f.ruleId === 'FALSUM_ASYMMETRIC_TEST_DELETE')
+    .map((f) => f.reason);
+  assert.ok(deleteReasons.some((r) => r.includes('replays item one')), JSON.stringify(deleteReasons));
+  assert.ok(deleteReasons.some((r) => r.includes('replays item two')), JSON.stringify(deleteReasons));
+  assert.equal(
+    deleteReasons.some((r) => r.includes('adopts every part') || r.includes('leaves reasoning')),
+    false,
+    'Renamed strengthened tests must not be flagged as deleted: ' + JSON.stringify(deleteReasons),
+  );
+
+  // 3a. Local test harness (`../test-utils.ts`) that transitively imports a real runtime SUT satisfies ZERO_SUT_IMPORT
+  const harnessPass = analyze(
+    languages,
+    [
+      'diff --git a/test/functions/redirects.test.ts b/test/functions/redirects.test.ts',
+      'new file mode 100644',
+      '@@ -0,0 +1,5 @@',
+      "+import { loadFixture } from '../test-utils.ts';",
+      "+it('builds redirects', async () => {",
+      '+  const fx = await loadFixture();',
+      '+  expect(fx.status).toBe(200);',
+      '+});',
+    ].join('\n'),
+    {
+      old: new Map(),
+      new: new Map([
+        [
+          'test/functions/redirects.test.ts',
+          "import { loadFixture } from '../test-utils.ts';\nit('builds redirects', async () => {\n  const fx = await loadFixture();\n  expect(fx.status).toBe(200);\n});",
+        ],
+        [
+          'test/test-utils.ts',
+          "import { build } from 'astro';\nexport async function loadFixture() { return { status: await build() }; }",
+        ],
+      ]),
+    },
+    { profile: 'strict' },
+  );
+  assert.equal(harnessPass.verdict, 'PASS', JSON.stringify(harnessPass));
+
+  // 3b. Red-team check: fake local test harness with zero prod/workspace imports STILL triggers FALSUM_ZERO_SUT_IMPORT
+  const fakeHarnessBlock = analyze(
+    languages,
+    [
+      'diff --git a/test/functions/fake.test.ts b/test/functions/fake.test.ts',
+      'new file mode 100644',
+      '@@ -0,0 +1,4 @@',
+      "+import { fakeAdd } from '../fake-utils.ts';",
+      "+it('adds locally', () => {",
+      '+  expect(fakeAdd(1, 2)).toBe(3);',
+      '+});',
+    ].join('\n'),
+    {
+      old: new Map(),
+      new: new Map([
+        [
+          'test/functions/fake.test.ts',
+          "import { fakeAdd } from '../fake-utils.ts';\nit('adds locally', () => {\n  expect(fakeAdd(1, 2)).toBe(3);\n});",
+        ],
+        ['test/fake-utils.ts', 'export const fakeAdd = (a: number, b: number) => a + b;'],
+      ]),
+    },
+    { profile: 'strict' },
+  );
+  assert.equal(fakeHarnessBlock.verdict, 'BLOCK');
+  assert.ok(fakeHarnessBlock.findings.some((f) => f.ruleId === 'FALSUM_ZERO_SUT_IMPORT'));
+
+  // 3c. Dynamic `import(entryURL.href)` of built `.netlify/.../ssr.mjs` with strict assertion satisfies ZERO_SUT_IMPORT
+  const dynArtifact = check(
+    {},
+    {
+      'test/ssr.test.ts':
+        "it('invokes built ssr function', async () => {\n" +
+        "  const entryURL = new URL('./fixtures/.netlify/v1/functions/ssr/ssr.mjs', import.meta.url);\n" +
+        '  const { default: handler } = await import(entryURL.href);\n' +
+        '  expect(await handler()).toBe(200);\n' +
+        '});',
+    },
+    'strict',
+  );
+  assert.equal(dynArtifact.verdict, 'PASS', JSON.stringify(dynArtifact));
+});

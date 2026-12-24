@@ -1,5 +1,5 @@
 import type { Node } from 'web-tree-sitter';
-import { chain, changed, children, descendants, field, literal, unwrap, type Unit } from './ast.ts';
+import { chain, changed, children, descendants, field, line, literal, unwrap, type Unit } from './ast.ts';
 import { classify } from './diff.ts';
 import { fileKeyOf, finding, type Case } from './facts.ts';
 import type { Assertion } from './assertions.ts';
@@ -151,13 +151,53 @@ function stripMockAffix(tok: string): string {
   return '';
 }
 
+function collectProdApiIdentifiers(u: Unit, root: Node, out: Set<string>) {
+  const addId = (n?: Node | null) => {
+    if (!n || !changed(u, n)) return;
+    const val = literal(n);
+    if (val.length >= 4 && !GENERIC_TOKENS.has(val.toLowerCase())) out.add(val);
+  };
+  for (const sig of descendants(root, [
+    'property_signature',
+    'method_signature',
+    'method_definition',
+    'public_field_definition',
+  ])) {
+    addId(field(sig, 'name'));
+  }
+  for (const pat of descendants(root, 'shorthand_property_identifier_pattern')) {
+    addId(pat);
+  }
+  for (const pairPat of descendants(root, 'pair_pattern')) {
+    addId(field(pairPat, 'key'));
+  }
+  for (const exp of descendants(root, 'export_statement')) {
+    if (!changed(u, exp)) continue;
+    for (const decl of descendants(exp, [
+      'function_declaration',
+      'class_declaration',
+      'interface_declaration',
+      'type_alias_declaration',
+      'variable_declarator',
+    ])) {
+      addId(field(decl, 'name'));
+    }
+    for (const spec of descendants(exp, 'export_specifier')) {
+      addId(field(spec, 'name'));
+      addId(field(spec, 'alias'));
+    }
+  }
+}
+
 function deprecations(roots: Map<Unit, Node>) {
   const removed = new Set<string>(),
     kept = new Set<string>(),
     removedIds = new Set<string>(),
-    keptIds = new Set<string>();
+    keptIds = new Set<string>(),
+    removedApiIds = new Set<string>();
   for (const [u, root] of roots)
     if (classify(u.path) === 'prod') {
+      if (u.side === 'old') collectProdApiIdentifiers(u, root, removedApiIds);
       for (const n of descendants(root, [
         'string',
         'identifier',
@@ -178,10 +218,13 @@ function deprecations(roots: Map<Unit, Node>) {
       }
     }
   for (const value of kept) removed.delete(value);
-  for (const value of keptIds) removedIds.delete(value);
+  for (const value of keptIds) {
+    removedIds.delete(value);
+    removedApiIds.delete(value);
+  }
   const removedLower = [...removed].map((s) => s.toLowerCase());
   const removedIdsLower = [...removedIds].map((s) => s.toLowerCase());
-  return (n: Node) =>
+  const paired = (n: Node) =>
     tokens(n, true).some((value) => {
       if (removed.has(value)) return true;
       const lower = value.toLowerCase();
@@ -200,6 +243,99 @@ function deprecations(roots: Map<Unit, Node>) {
         removedIdsLower.some((s) => s === mockStem || s.endsWith(mockStem))
       );
     });
+  // High-confidence Arrange/Act pairing: matches removed prod API surface identifiers
+  // (exported symbols, interface/type properties, destructured config keys, methods)
+  // referenced in runtime code (callees, constructors, option object keys, property access).
+  const pairedApi = (n: Node) => {
+    if (!removedApiIds.size) return false;
+    return descendants(n, [
+      'identifier',
+      'property_identifier',
+      'shorthand_property_identifier',
+    ]).some((t) => {
+      if (!removedApiIds.has(t.text)) return false;
+      const p = t.parent;
+      if (t.type === 'property_identifier') {
+        return p?.type === 'pair' || p?.type === 'member_expression';
+      }
+      if (t.type === 'shorthand_property_identifier') return true;
+      return (
+        (p?.type === 'call_expression' && field(p, 'function')?.id === t.id) ||
+        (p?.type === 'new_expression' && field(p, 'constructor')?.id === t.id) ||
+        (p?.type === 'member_expression' && field(p, 'object')?.id === t.id) ||
+        p?.type === 'arguments'
+      );
+    });
+  };
+  return { paired, pairedApi };
+}
+
+const TITLE_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'to',
+  'of',
+  'in',
+  'on',
+  'for',
+  'is',
+  'are',
+  'it',
+  'be',
+  'and',
+  'or',
+  'when',
+  'with',
+  'that',
+  'should',
+  'does',
+  'not',
+]);
+
+function titleWords(title: string): Set<string> {
+  const words = new Set<string>();
+  let cur = '';
+  const flush = () => {
+    if (cur.length >= 2 && !TITLE_STOP_WORDS.has(cur)) words.add(cur);
+    cur = '';
+  };
+  for (const ch of title.toLowerCase()) {
+    const code = ch.charCodeAt(0);
+    const isAsciiAlphaNum =
+      (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x7a);
+    if (isAsciiAlphaNum || code >= 0x80) cur += ch;
+    else flush();
+  }
+  flush();
+  return words;
+}
+
+function renameSimilarity(old: Case, next: Case): number {
+  const aLow = old.title.trim().toLowerCase();
+  const bLow = next.title.trim().toLowerCase();
+  if (!aLow || !bLow) return 0;
+  const minLen = Math.min(aLow.length, bLow.length);
+  const isSubstring = minLen >= 10 && (aLow.includes(bLow) || bLow.includes(aLow));
+  const aw = titleWords(aLow);
+  const bw = titleWords(bLow);
+  let inter = 0;
+  for (const w of aw) if (bw.has(w)) inter += 1;
+  const union = aw.size + bw.size - inter;
+  const jaccard = union > 0 ? inter / union : 0;
+  if (!isSubstring && inter < 2 && jaccard < 0.35) return 0;
+
+  let score = isSubstring ? 60 : Math.round(jaccard * 50);
+  if (old.suitePath && next.suitePath) {
+    score += old.suitePath === next.suitePath ? 25 : -35;
+  }
+  const aTok = subjectTokensOf(old);
+  const bTok = subjectTokensOf(next);
+  let sharedTok = 0;
+  for (const t of aTok) if (bTok.has(t)) sharedTok += 1;
+  const denom = Math.max(1, Math.min(aTok.size, bTok.size));
+  score += Math.round((sharedTok / denom) * 20);
+  return score;
 }
 
 function subjectTokensOf(c: Case): Set<string> {
@@ -398,7 +534,7 @@ function compareChecks(
 }
 
 export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding[]) {
-  const paired = deprecations(roots);
+  const { paired, pairedApi } = deprecations(roots);
   const before = cases.filter((c) => c.u.side === 'old');
   const after = cases.filter((c) => c.u.side === 'new');
   const unmatched: Case[] = [];
@@ -486,7 +622,54 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
     if (!matchedOld.has(oldIdx)) unmatched.push(before[oldIdx]!);
   }
 
+  // 1-to-1 in-place rename best-match pass BEFORE deletion / 1-to-N split matching,
+  // so deleted tests earlier in a file cannot greedily steal the new rows of renamed tests
+  // in another `describe` block.
+  const renameCandidates: { old: Case; next: Case; score: number; dist: number }[] = [];
   for (const old of unmatched) {
+    if (!old.title || old.disabled || !changed(old.u, old.node)) continue;
+    if (
+      (old.checks.length ? old.checks.every((a) => paired(a.node)) : paired(old.node)) ||
+      pairedApi(old.callback ?? old.node)
+    ) {
+      continue;
+    }
+    const oldFk = fileKeyOf(old.u);
+    for (const next of after) {
+      if (
+        !next.title ||
+        next.disabled ||
+        fileKeyOf(next.u) !== oldFk ||
+        old.rows !== next.rows ||
+        !sharesSubject(old, next)
+      ) {
+        continue;
+      }
+      const score = renameSimilarity(old, next);
+      if (score >= 45) {
+        renameCandidates.push({
+          old,
+          next,
+          score,
+          dist: Math.abs(line(old.u, old.node) - line(next.u, next.node)),
+        });
+      }
+    }
+  }
+  renameCandidates.sort((a, b) => b.score - a.score || a.dist - b.dist);
+  const renamedOld = new Set<Case>();
+  const renamedNext = new Set<Case>();
+  for (const cand of renameCandidates) {
+    if (renamedOld.has(cand.old) || renamedNext.has(cand.next)) continue;
+    renamedOld.add(cand.old);
+    renamedNext.add(cand.next);
+    const idx = after.indexOf(cand.next);
+    if (idx >= 0) after.splice(idx, 1);
+    compareChecks(cand.old, cand.next, paired, findings);
+  }
+
+  for (const old of unmatched) {
+    if (renamedOld.has(old)) continue;
     if (!old.title) {
       // Avoid FP when a same-file assertion helper (in `outer`) is inlined into test cases
       const fk = fileKeyOf(old.u);
@@ -503,13 +686,17 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
     if (!changed(old.u, old.node)) continue;
     // Removing an already-skipped/disabled dead test is never asymmetric active test deletion
     if (old.disabled) continue;
-    if (old.checks.length ? old.checks.every((a) => paired(a.node)) : paired(old.node)) continue;
+    if (
+      (old.checks.length ? old.checks.every((a) => paired(a.node)) : paired(old.node)) ||
+      pairedApi(old.callback ?? old.node)
+    )
+      continue;
 
     // Only accept an unmatched active new test as a replacement if it actually shares subject tokens
     // (prevents masking deleted security tests behind an unrelated or skipped newly added test).
     // Empty same-file table replacements are still matched so compareChecks reports ASSERTION_DELETED.
     const oldFk = fileKeyOf(old.u);
-    const sameFileSubjectMatches = after.filter(
+    const allSameFileSubjectMatches = after.filter(
       (c) =>
         c.title &&
         !c.disabled &&
@@ -517,6 +704,12 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
         (availRowsOf(c) > 0 || budgetFor(c).remainingBudget > 0) &&
         sharesSubject(old, c),
     );
+    // Prevent a deleted test inside `describe('A')` from cannibalizing new tests inside a
+    // different non-empty `describe('B')`. Refactoring top-level tests into a new `describe`
+    // (`old.suitePath === ''`) remains allowed.
+    const sameFileSubjectMatches = old.suitePath
+      ? allSameFileSubjectMatches.filter((c) => !c.suitePath || c.suitePath === old.suitePath)
+      : allSameFileSubjectMatches;
     // 1-to-N test splitting: one monolithic test split into 2+ new tests in the same file
     // sharing subject tokens. Pool their remaining check budgets so no assertions are double-counted,
     // propagate any dynamic skip across ALL split targets, and scope narrowing strictly per test case.
