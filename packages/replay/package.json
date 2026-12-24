@@ -23,6 +23,7 @@
   },
   "files": [
     "dist",
+    "wasm",
     "README.md",
     "LICENSE"
   ],
@@ -38,7 +39,6 @@
   },
   "dependencies": {
     "@falsum/core": "0.1.2",
-    "@vscode/tree-sitter-wasm": "^0.3.1",
     "web-tree-sitter": "~0.25.10"
   }
 }

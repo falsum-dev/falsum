@@ -298,7 +298,27 @@ export function withTrees<T>(
           if (!inner) break;
           error = inner;
         }
-        throw new Error('Syntax error in ' + u.side + ' ' + u.path + ':' + line(u, error));
+        const col = error.startPosition.column + 1;
+        let snippet = '';
+        let prevSpace = true;
+        for (const ch of error.text) {
+          const code = ch.charCodeAt(0);
+          if (ch === '\r' || ch === '\n' || ch === '\t' || ch === ' ') {
+            if (!prevSpace && snippet.length < 60) {
+              snippet += ' ';
+              prevSpace = true;
+            }
+          } else if (code >= 0x20 && code !== 0x7f) {
+            snippet += ch;
+            prevSpace = false;
+          }
+          if (snippet.length >= 60) break;
+        }
+        snippet = snippet.trim();
+        const near = snippet ? ' near ' + JSON.stringify(snippet) : '';
+        throw new Error(
+          'Syntax error in ' + u.side + ' ' + u.path + ':' + line(u, error) + ':' + col + near,
+        );
       }
     }
     return run(roots);

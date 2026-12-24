@@ -2016,3 +2016,42 @@ test('Stage 2.10: zero-FP default profile, per-rule block override, tamper prote
     ).includes('FALSUM_TAUTOLOGY'),
   );
 });
+
+test('modern TypeScript 4.7-5.x syntax parses cleanly without false INFRA_ERROR while broken syntax fails closed', () => {
+  const modernProd = [
+    'export type * from "./types.ts";',
+    'export type * as Ns from "./types.ts";',
+    'export interface Internals<out O = unknown, in I = unknown> { output: O; input: I; }',
+    'export class App<const in out BasePath extends string = ""> {',
+    '  status<const Code extends number>(code: Code): Code { return code; }',
+    '}',
+    'export interface Handler {',
+    '  <E extends object, R = unknown>(...args: [fn: (c: E) => R]): Promise<R> &',
+    '    Record<string, R>',
+    '  <Param = never>(p: Param): Param',
+    '}',
+  ].join('\n');
+  const modernTest = [
+    "import { vi, it, expect } from 'vitest';",
+    "import { App } from './app';",
+    "vi.mock('./parser', async () => {",
+    "  const actual = await vi.importActual<typeof import('./parser')>('./parser');",
+    '  return { ...actual, parse: vi.fn(actual.parse) };',
+    '});',
+    "it('handles generic function type args and modern TS', () => {",
+    '  const app = new App();',
+    '  expect(app.status(200)).toBe(200);',
+    '  const assertType = <T>(_v: unknown) => {};',
+    '  assertType<<Code extends number>(statusCode: Code) => Code>(app.status);',
+    '});',
+  ].join('\n');
+
+  const res = check({}, { 'src/app.ts': modernProd, 'src/app.test.ts': modernTest });
+  assert.equal(res.verdict, 'PASS', JSON.stringify(res));
+  assert.deepEqual(res.errors, []);
+
+  // Broken syntax still fails closed with actionable line:col and snippet
+  const broken = check({}, { 'src/broken.ts': 'export const = ;' });
+  assert.equal(broken.verdict, 'INFRA_ERROR');
+  assert.match(broken.errors[0] ?? '', /^Syntax error in new src\/broken\.ts:1:\d+/);
+});

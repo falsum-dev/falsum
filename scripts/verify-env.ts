@@ -1,19 +1,9 @@
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { Language, Parser } from 'web-tree-sitter';
+import { Parser } from 'web-tree-sitter';
 import { Utf8ToUtf16IndexTable } from '../packages/core/src/utf8-index.ts';
-
-async function loadGrammar(specifier: string): Promise<Language> {
-  const wasmPath = fileURLToPath(import.meta.resolve(specifier));
-  const wasmBytes = await readFile(wasmPath);
-  return Language.load(wasmBytes);
-}
+import { grammars } from '../packages/replay/src/grammars.ts';
 
 async function main(): Promise<void> {
-  await Parser.init();
-
-  const tsLang = await loadGrammar('@vscode/tree-sitter-wasm/wasm/tree-sitter-typescript.wasm');
-  const tsxLang = await loadGrammar('@vscode/tree-sitter-wasm/wasm/tree-sitter-tsx.wasm');
+  const { ts: tsLang, tsx: tsxLang } = await grammars();
 
   // Deliberately include 4-byte emoji + 3-byte em-dash + 2-byte Cyrillic before the assertion
   const sampleTs = [
