@@ -302,7 +302,12 @@ try {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => /error TS\d+:/.test(line))
-    .filter((line) => !line.startsWith('node_modules/web-tree-sitter/'));
+    .filter(
+      (line) =>
+        !/node_modules[\\/]web-tree-sitter[\\/]web-tree-sitter\.d\.ts\(\d+,\d+\):\s*error TS2304:\s*Cannot find name 'EmscriptenModule'\.?$/.test(
+          line,
+        ),
+    );
   assert.equal(
     nonUpstreamErrors.length,
     0,
