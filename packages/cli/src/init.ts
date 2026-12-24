@@ -32,12 +32,15 @@ function resolveRepoRoot(startCwd: string): string {
   }
 }
 
-const SAFE_GIT_REF = /^[A-Za-z0-9._/@^~-]+$/;
+const SAFE_GIT_REF = /^[A-Za-z0-9._/@~-]+$/;
 
 export function validateInitBaseRef(ref: string): string {
   if (
     !ref ||
     ref.startsWith('-') ||
+    ref.startsWith('~') ||
+    ref.startsWith('/') ||
+    ref.endsWith('/') ||
     ref.endsWith('.') ||
     ref.endsWith('.lock') ||
     ref.includes('..') ||
@@ -46,7 +49,7 @@ export function validateInitBaseRef(ref: string): string {
     !SAFE_GIT_REF.test(ref)
   ) {
     throw new Error(
-      `Invalid --base ref "${ref}" for falsum init (allowed characters: A-Za-z0-9._/@^~-, no shell metacharacters)`,
+      `Invalid --base ref "${ref}" for falsum init (allowed characters: A-Za-z0-9._/@~-, no leading -/~/ or shell metacharacters)`,
     );
   }
   return ref;
@@ -60,8 +63,10 @@ function buildHookCommand(target: 'claude-code' | 'cursor', base?: string): stri
 
 function isFalsumHookCommand(cmd: string, target: 'claude-code' | 'cursor'): boolean {
   const trimmed = cmd.trim();
+  const pkgToken = '(?:@falsum/cli|falsum)(?:@[A-Za-z0-9._-]+)?';
   const pattern = new RegExp(
-    `^(?:npx\\s+(?:-y\\s+)?(?:@falsum/cli|falsum)|falsum(?:-cli)?(?:\\.cmd)?|node\\s+\\S+)\\s+hook\\s+${target}(?:\\s|$)`,
+    `^(?:(?:npx\\s+(?:(?:-y|--yes)\\s+)?|pnpm\\s+dlx\\s+|bunx\\s+)${pkgToken}|falsum(?:-cli)?(?:\\.cmd)?|node\\s+(?:--\\S+\\s+)*\\S*falsum\\S*)\\s+hook\\s+${target}(?:\\s|$)`,
+    'i',
   );
   return pattern.test(trimmed);
 }
@@ -223,12 +228,12 @@ function mergeCursorHooks(
   };
 }
 
-function hasPackageManagerField(rootDir: string): boolean {
+function hasPnpmPackageManagerField(rootDir: string): boolean {
   const pkgPath = join(rootDir, 'package.json');
   if (!existsSync(pkgPath)) return false;
   try {
     const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
-    return typeof parsed.packageManager === 'string' && parsed.packageManager.trim().length > 0;
+    return typeof parsed.packageManager === 'string' && parsed.packageManager.trim().startsWith('pnpm@');
   } catch {
     return false;
   }
@@ -251,7 +256,7 @@ function buildGithubWorkflow(rootDir: string, version: string, base?: string): s
     );
   } else if (hasPnpm) {
     setupSteps.push('      - uses: pnpm/action-setup@v4');
-    if (!hasPackageManagerField(rootDir)) {
+    if (!hasPnpmPackageManagerField(rootDir)) {
       setupSteps.push('        with:', '          version: 9');
     }
     setupSteps.push(

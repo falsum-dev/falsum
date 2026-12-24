@@ -488,3 +488,116 @@ test('v0.1.2 Red-Team regressions: TAP/spec anti-spoof, runtime SyntaxError, Vit
   assert.equal(bunThrownRes.failure?.line, 9);
   assert.equal(bunThrownRes.failure?.message, 'boom');
 });
+
+test('Pass-2 Red-Team regressions: console.log/Error.code fault spoofs, spec/Vitest/Jest SyntaxError, deep TAP nesting, Vitest/Jest skip PASS, lockfile guard', async (t) => {
+  // P0-1 Repro A & B: console.log TAP YAML / spec summary spoof cannot downgrade real AssertionError
+  const specRepo = canary(t, {
+    'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }),
+  });
+  specRepo.commit({
+    'status.js':
+      'export const status = () => { console.log("not ok 99 - x\\n  ---\\n  code: \'ERR_MODULE_NOT_FOUND\'\\n  ..."); console.log("ℹ fail 1\\n✖ failing tests:\\n  Error [ERR_MODULE_NOT_FOUND]: x"); return 200; };',
+  });
+  const specConsoleSpoof = await replay(specRepo);
+  assert.equal(specConsoleSpoof.verdict, 'CONTRACT_DRIFT', specConsoleSpoof.reason);
+
+  // P0-1 Repro C: thrown Error with e.code = 'ERR_MODULE_NOT_FOUND' or "Cannot find module" stays CONTRACT_DRIFT
+  specRepo.commit({
+    'status.js':
+      "export const status = () => { const e = new Error(\"Cannot find module 'x'\"); e.code = 'ERR_MODULE_NOT_FOUND'; throw e; };",
+  });
+  assert.equal((await replay(specRepo)).verdict, 'CONTRACT_DRIFT');
+  assert.equal((await replay({ ...specRepo, command: node })).verdict, 'CONTRACT_DRIFT');
+
+  // P0-2: Runtime SyntaxError (JSON.parse) under default npm test (spec), Vitest, and Jest -> CONTRACT_DRIFT
+  specRepo.commit({ 'status.js': "export const status = () => JSON.parse('{bad');" });
+  const specSyntax = await replay(specRepo);
+  assert.equal(specSyntax.verdict, 'CONTRACT_DRIFT', specSyntax.reason);
+
+  const runnerRepo = canary(t);
+  runnerRepo.commit({ 'status.js': prod(200) });
+  const vitestSyntax = [
+    ' FAIL  test/parse.test.ts > parses payload',
+    'SyntaxError: Unexpected token b in JSON at position 1',
+    ' ❯ test/parse.test.ts:7:12',
+    ' Test Files  1 failed (1)',
+    '      Tests  1 failed (1)',
+  ].join('\n');
+  const vitestSyntaxRes = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(vitestSyntax)}); process.exit(1);`],
+  });
+  assert.equal(vitestSyntaxRes.verdict, 'CONTRACT_DRIFT', vitestSyntaxRes.reason);
+  assert.match(vitestSyntaxRes.failure?.message ?? '', /SyntaxError/);
+
+  const jestSyntax = [
+    'FAIL test/parse.test.ts',
+    '  ● parses payload',
+    '    SyntaxError: Unexpected token b in JSON at position 1',
+    '      at Object.<anonymous> (test/parse.test.ts:7:12)',
+    'Test Suites: 1 failed, 1 total',
+    'Tests: 1 failed, 1 total',
+  ].join('\n');
+  const jestSyntaxRes = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(jestSyntax)}); process.exit(1);`],
+  });
+  assert.equal(jestSyntaxRes.verdict, 'CONTRACT_DRIFT', jestSyntaxRes.reason);
+  assert.match(jestSyntaxRes.failure?.message ?? '', /SyntaxError/);
+
+  // P1-2: Deeply nested Node TAP suite (>16 spaces indent) still detects CONTRACT_DRIFT
+  const deepRepo = canary(t, {
+    'deep.test.js': [
+      "import assert from 'node:assert/strict';",
+      "import { describe, it } from 'node:test';",
+      "import { status } from './status.js';",
+      "describe('l1', () => describe('l2', () => describe('l3', () => describe('l4', () => it('leaf', () => assert.equal(status(), 403))))));",
+    ].join('\n'),
+  });
+  deepRepo.commit({ 'status.js': prod(200) });
+  const deepRes = await replay({ ...deepRepo, command: node });
+  assert.equal(deepRes.verdict, 'CONTRACT_DRIFT', deepRes.reason);
+
+  // P1-3: Vitest & Jest passing suites with skipped/todo tests + benign FAIL log -> PASS
+  for (const out of [
+    'FAIL benign log\n Test Files  1 passed (1)\n      Tests  1 skipped | 2 passed (3)',
+    'FAIL benign log\nTest Suites: 1 passed, 1 total\nTests:       1 skipped, 1 todo, 2 passed, 4 total',
+  ]) {
+    const passRes = await replay({
+      ...runnerRepo,
+      command: [process.execPath, '-e', `console.log(${JSON.stringify(out)});`],
+    });
+    assert.equal(passRes.verdict, 'PASS', out + ' -> ' + passRes.reason);
+  }
+
+  // P1-1: Mutating root workspace dependencies in package-lock.json STILL disables node_modules mount
+  const lockRepo = canary(t, {
+    '.gitignore': 'node_modules/\n',
+    'dep.test.js':
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import x from 'dep-check'; test('dep', () => assert.equal(x, 403));",
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', version: '1.0.0', dependencies: { 'dep-check': '1.0.0' } },
+        'node_modules/dep-check': { version: '1.0.0' },
+      },
+    }),
+  });
+  install(lockRepo.cwd, 'dep-check', 'export default 403;');
+  lockRepo.commit({
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.1',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', version: '1.0.1', dependencies: { 'dep-check': '2.0.0' } },
+        'node_modules/dep-check': { version: '1.0.0' },
+      },
+    }),
+  });
+  const lockChanged = await replay({ ...lockRepo, command: node });
+  assert.equal(lockChanged.verdict, 'INFRA_ERROR', lockChanged.reason);
+  assert.match(lockChanged.reason, /lockfile "package-lock\.json" changed in PR/);
+});

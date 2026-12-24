@@ -73,8 +73,8 @@ if (args[0] === 'init') {
         github = true;
       } else if (opt === '--dry-run') dryRun = true;
       else if (opt === '--force') force = true;
-      else if (opt === '--base') {
-        const value = initArgs.shift();
+      else if (opt === '--base' || opt.startsWith('--base=')) {
+        const value = opt === '--base' ? initArgs.shift() : opt.slice('--base='.length);
         if (!value || value.startsWith('-')) throw new Error('Expected a Git ref after --base');
         initBase = value;
       } else throw new Error('Unknown init option: ' + opt);
@@ -191,7 +191,11 @@ function mergePassingReceipts(first: Receipt, next: Receipt): Receipt {
       ? first.replay
       : next.replay?.verdict === 'CONTRACT_DRIFT'
         ? next.replay
-        : first.replay ?? next.replay;
+        : first.replay?.verdict === 'PASS'
+          ? first.replay
+          : next.replay?.verdict === 'PASS'
+            ? next.replay
+            : first.replay ?? next.replay;
   return {
     schemaVersion: 'falsum.receipt.v1',
     verdict: 'PASS',
@@ -217,8 +221,8 @@ async function execute(payload: HookPayload): Promise<Receipt> {
 
   while (options.length) {
     const option = options.shift()!;
-    if (option === '--base') {
-      const value = options.shift();
+    if (option === '--base' || option.startsWith('--base=')) {
+      const value = option === '--base' ? options.shift() : option.slice('--base='.length);
       if (!value || value.startsWith('-')) throw new Error('Expected a Git ref after --base');
       base = value;
     } else if (option === '--strict') strict = true;

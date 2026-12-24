@@ -91,21 +91,21 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const files = fs.readdirSync("/tmp/falsum-n22-pack").filter((f) => f.endsWith(".tgz"));
-            const byPrefix = (p) => "file:/tmp/falsum-n22-pack/" + files.find((f) => f.startsWith(p));
+            const byPattern = (re) => "file:/tmp/falsum-n22-pack/" + files.find((f) => re.test(f));
             const pkg = {
               name: "n22-consumer",
               private: true,
               type: "module",
               dependencies: {
-                falsum: byPrefix("falsum-0."),
-                "@falsum/core": byPrefix("falsum-core-"),
-                "@falsum/replay": byPrefix("falsum-replay-"),
-                "@falsum/cli": byPrefix("falsum-cli-"),
+                falsum: byPattern(/^falsum-\d+\./),
+                "@falsum/core": byPattern(/^falsum-core-/),
+                "@falsum/replay": byPattern(/^falsum-replay-/),
+                "@falsum/cli": byPattern(/^falsum-cli-/),
               },
               overrides: {
-                "@falsum/core": byPrefix("falsum-core-"),
-                "@falsum/replay": byPrefix("falsum-replay-"),
-                "@falsum/cli": byPrefix("falsum-cli-"),
+                "@falsum/core": byPattern(/^falsum-core-/),
+                "@falsum/replay": byPattern(/^falsum-replay-/),
+                "@falsum/cli": byPattern(/^falsum-cli-/),
               },
             };
             fs.writeFileSync("/tmp/falsum-n22-consumer/package.json", JSON.stringify(pkg, null, 2));

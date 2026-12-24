@@ -35,7 +35,7 @@ function safeAnnotationFile(raw: string | undefined): string | undefined {
   if (!clean || /[\r\n]/.test(clean)) return undefined;
   if (isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean)) return undefined;
   const norm = clean.replaceAll('\\', '/').replace(/^\.\//, '');
-  if (!norm || norm === '..' || norm.startsWith('../') || norm.includes('/../')) return undefined;
+  if (!norm || norm.split('/').includes('..')) return undefined;
   return norm;
 }
 
@@ -46,11 +46,7 @@ export function escapeHtmlCode(raw: string): string {
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('|', '&#124;')
-    .replaceAll('`', '&#96;');
-}
-
-export function escapeMdCell(raw: string): string {
-  return escapeHtmlCode(raw)
+    .replaceAll('`', '&#96;')
     .replaceAll('\\', '&#92;')
     .replaceAll('[', '&#91;')
     .replaceAll(']', '&#93;')
@@ -60,6 +56,10 @@ export function escapeMdCell(raw: string): string {
     .replaceAll('://', '&#58;//')
     .replaceAll(/\bwww\./gi, 'www&#46;')
     .replaceAll('@', '&#64;');
+}
+
+export function escapeMdCell(raw: string): string {
+  return escapeHtmlCode(raw);
 }
 
 interface AnnotationItem {

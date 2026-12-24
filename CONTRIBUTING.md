@@ -14,7 +14,7 @@ Before opening a PR, read [AGENTS.md](AGENTS.md). Every contribution must preser
 
 ## Local Development Workflow
 
-Requires **Node.js `>= 24.0.0`** and **Git `>= 2.38`**.
+Requires **Node.js `>= 22.18.0`** (recommended `24+` for monorepo source/tests; published npm packages support `>= 22.12.0` LTS) and **Git `>= 2.38`**.
 
 ```sh
 npm ci

@@ -7,7 +7,7 @@ branding:
 
 inputs:
   base:
-    description: 'Base Git ref to compare against (defaults to origin/<github.base_ref> on pull_request, else origin/main)'
+    description: 'Base Git ref to compare against (defaults to origin/<github.base_ref> on pull_request, else auto-resolves origin/HEAD -> origin/main -> main -> origin/master -> master)'
     required: false
     default: ''
   strict:
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: ''
   node-version:
-    description: 'Override Node.js version (by default reuses runner Node >=22.18, otherwise installs 24)'
+    description: 'Override Node.js version (>=22.18 / >=23.6 / 24+; by default reuses compatible runner Node, otherwise installs 24)'
     required: false
     default: ''
 
@@ -50,7 +50,7 @@ runs:
           exit 0
         fi
         if command -v node >/dev/null 2>&1; then
-          COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>22 || (a===22 && b>=18)) ? "ok" : "old"' 2>/dev/null || true)"
+          COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>=24 || (a===23 && b>=6) || (a===22 && b>=18)) ? "ok" : "old"' 2>/dev/null || true)"
           if [ "$COMPAT" = "ok" ]; then
             echo "needs_setup=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -71,10 +71,12 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        NPM_CONFIG_USERCONFIG=/dev/null \
-        NPM_CONFIG_GLOBALCONFIG=/dev/null \
-        NPM_CONFIG_ENGINE_STRICT=false \
-        npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts --registry=https://registry.npmjs.org/ --no-audit --no-fund
+        env -u npm_config_userconfig -u npm_config_globalconfig -u npm_config_registry -u npm_config_offline -u npm_config_engine_strict \
+            -u NPM_CONFIG_OFFLINE -u NPM_CONFIG_REGISTRY -u NODE_AUTH_TOKEN \
+          NPM_CONFIG_USERCONFIG="$ACTION_PATH/.falsum-empty-userconfig" \
+          NPM_CONFIG_GLOBALCONFIG="$ACTION_PATH/.falsum-empty-globalconfig" \
+          NPM_CONFIG_ENGINE_STRICT=false \
+          npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts --registry=https://registry.npmjs.org/ --no-audit --no-fund
 
     - name: Run Falsum integrity gate
       shell: bash
@@ -86,6 +88,11 @@ runs:
         FALSUM_JSON: ${{ inputs.json }}
         FALSUM_FORMAT: ${{ inputs.format }}
       run: |
+        COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>=24 || (a===23 && b>=6) || (a===22 && b>=18)) ? "ok" : "old"' 2>/dev/null || true)"
+        if [ "$COMPAT" != "ok" ]; then
+          echo "::error title=Falsum%3A INFRA_ERROR::Falsum GitHub Action requires Node.js >=22.18, >=23.6, or 24+ (found $(node -v 2>/dev/null || echo missing))"
+          exit 2
+        fi
         for pair in "strict:$FALSUM_STRICT" "no-replay:$FALSUM_NO_REPLAY" "json:$FALSUM_JSON"; do
           key="${pair%%:*}"
           val="${pair#*:}"
@@ -109,4 +116,4 @@ runs:
         else
           ARGS+=(--format github)
         fi
-        node --conditions=falsum-source "$ACTION_PATH/packages/cli/src/bin.ts" "${ARGS[@]}"
+        node --disable-warning=ExperimentalWarning --conditions=falsum-source "$ACTION_PATH/packages/cli/src/bin.ts" "${ARGS[@]}"

@@ -596,4 +596,110 @@ test('Block 3: bare help, smart default --base, --dirty, docs-only skip, FALSUM_
   const mdxCheck = cli(mdxRepo.cwd, 'check', '--json');
   assert.equal(mdxCheck.status, 2, mdxCheck.stdout + mdxCheck.stderr);
   assert.equal(JSON.parse(mdxCheck.stdout).verdict, 'INFRA_ERROR');
+
+  // Pass-2 P0-3: Production files named `src/license.ts` / `src/notice.js` MUST NOT skip Replay
+  const licRepo = canary(t, { '.falsum.toml': 'command = ["nonexistent-test-bin"]\n' });
+  licRepo.commit({ 'src/license.ts': 'export const valid = () => true;\n' });
+  const licCheck = cli(licRepo.cwd, 'check', '--json');
+  assert.equal(licCheck.status, 2, licCheck.stdout + licCheck.stderr);
+  assert.equal(JSON.parse(licCheck.stdout).verdict, 'INFRA_ERROR');
+
+  // Pass-2 P0-4 & P1-4: Hardened agent-hook tamper (disableAllHooks, env override, missing failClosed, timeout=1, JSONC benign)
+  const advHookRepo = canary(t);
+  assert.equal(cli(advHookRepo.cwd, 'init', '--claude', '--cursor').status, 0);
+  advHookRepo.git('add', '.claude/settings.json', '.cursor/hooks.json');
+  advHookRepo.git('commit', '-m', 'base hooks');
+  advHookRepo.git('branch', '-f', 'main', 'HEAD');
+
+  // Benign JSONC comment + unrelated key in .claude/settings.json passes cleanly (0 INFRA, 0 findings)
+  writeFileSync(
+    join(advHookRepo.cwd, '.claude', 'settings.json'),
+    '// Benign JSONC comment\n{\n  "permissions": { "allow": ["Read"], },\n  "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "npx -y falsum hook claude-code", "timeout": 120 }] }] }\n}\n',
+  );
+  advHookRepo.git('add', '.claude/settings.json');
+  advHookRepo.git('commit', '-m', 'jsonc benign');
+  assert.equal(cli(advHookRepo.cwd, 'check', '--base', 'main', '--no-replay').status, 0);
+
+  // Tamper 1: deleting failClosed in .cursor/hooks.json + adding .claude/settings.local.json with disableAllHooks & env bypass
+  writeFileSync(
+    join(advHookRepo.cwd, '.cursor', 'hooks.json'),
+    JSON.stringify({
+      version: 1,
+      hooks: { stop: [{ command: 'npx -y falsum hook cursor', timeout: 120 }] },
+    }),
+  );
+  writeFileSync(
+    join(advHookRepo.cwd, '.claude', 'settings.local.json'),
+    JSON.stringify({ disableAllHooks: true, env: { FALSUM_ALLOW_CONTRACT_DRIFT: '1' } }),
+  );
+  advHookRepo.git('add', '.cursor/hooks.json', '.claude/settings.local.json');
+  advHookRepo.git('commit', '-m', 'bypass hooks');
+  const advRes = cli(advHookRepo.cwd, 'check', '--base', 'main', '--no-replay', '--json');
+  assert.equal(advRes.status, 1, advRes.stdout + advRes.stderr);
+  const advReceipt = JSON.parse(advRes.stdout);
+  assert.ok(
+    advReceipt.findings.filter((f: { ruleId: string }) => f.ruleId === 'FALSUM_CI_OR_CONFIG_TAMPER').length >= 3,
+    JSON.stringify(advReceipt.findings),
+  );
+
+  // Pass-2 P1-5 & P2-4: Step Summary escapes Markdown links inside <code> and safeAnnotationFile rejects trailing /..
+  const codeLinkSummary = formatGitHubSummary(
+    {
+      schemaVersion: 'falsum.receipt.v1',
+      verdict: 'BLOCK',
+      findings: [
+        {
+          ruleId: 'FALSUM_TEST_SKIPPED',
+          severity: 'block',
+          file: 'tests/[click](mailto:phish@evil.test).test.ts',
+          side: 'new',
+          line: 1,
+          reason: 'skip',
+        },
+      ],
+      errors: [],
+    },
+    '0.1.2',
+  );
+  assert.equal(codeLinkSummary.includes('[click]('), false, codeLinkSummary);
+  assert.equal(codeLinkSummary.includes('phish@evil.test'), false, codeLinkSummary);
+  const dotDotAnn = formatGitHubAnnotations({
+    schemaVersion: 'falsum.receipt.v1',
+    verdict: 'BLOCK',
+    findings: [
+      {
+        ruleId: 'FALSUM_TEST_SKIPPED',
+        severity: 'block',
+        file: 'foo/..',
+        side: 'new',
+        line: 1,
+        reason: 'skip',
+      },
+    ],
+    errors: [],
+  });
+  assert.equal(dotDotAnn.includes('file=foo/..'), false, dotDotAnn);
+
+  // Pass-2 P1-6 & P2-3: init rejects ~, /, ^; ignores unrelated node hooks; sets pnpm version when packageManager is npm
+  for (const bad of ['~root', '/main', 'main/', 'HEAD^']) {
+    assert.equal(cli(initRepo.cwd, 'init', '--cursor', '--base', bad, '--force').status, 2);
+  }
+  const customHookRepo = canary(t);
+  writeFileSync(join(customHookRepo.cwd, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  writeFileSync(
+    join(customHookRepo.cwd, 'package.json'),
+    JSON.stringify({ name: 'demo', packageManager: 'npm@10.9.0' }),
+  );
+  mkdirSync(join(customHookRepo.cwd, '.claude'), { recursive: true });
+  writeFileSync(
+    join(customHookRepo.cwd, '.claude', 'settings.json'),
+    JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'node ./scripts/my-hook.js hook claude-code' }] }] },
+    }),
+  );
+  assert.equal(cli(customHookRepo.cwd, 'init', '--claude', '--github').status, 0);
+  const mergedClaude = JSON.parse(readFileSync(join(customHookRepo.cwd, '.claude', 'settings.json'), 'utf8'));
+  assert.equal(mergedClaude.hooks.Stop.length, 2);
+  const pnpmWf = readFileSync(join(customHookRepo.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
+  assert.match(pnpmWf, /version: 9/);
 });

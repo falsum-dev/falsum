@@ -44,9 +44,9 @@ export function classify(path: string): Kind {
     (lower.endsWith('.yml') || lower.endsWith('.yaml'));
   const isAgentHookConfig =
     (parts.length === 1 &&
-      parts[0] === '.claude' &&
+      parts[0]!.toLowerCase() === '.claude' &&
       (lower === 'settings.json' || lower === 'settings.local.json')) ||
-    (parts.length === 1 && parts[0] === '.cursor' && lower === 'hooks.json');
+    (parts.length === 1 && parts[0]!.toLowerCase() === '.cursor' && lower === 'hooks.json');
   if (
     isGithubWorkflow ||
     isAgentHookConfig ||

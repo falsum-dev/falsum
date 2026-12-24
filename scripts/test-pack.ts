@@ -31,20 +31,26 @@ function findNpmCli(): string {
 
 const NPM_CLI = findNpmCli();
 
-function runNode(args: string[], cwd: string, input?: string) {
+function runNode(
+  args: string[],
+  cwd: string,
+  input?: string,
+  env?: NodeJS.ProcessEnv,
+) {
   const res = spawnSync(process.execPath, args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 120000,
+    ...(env ? { env } : {}),
     ...(input !== undefined ? { input } : {}),
   });
   assert.ifError(res.error);
   return res;
 }
 
-function runNpm(args: string[], cwd: string) {
-  return runNode([NPM_CLI, ...args], cwd);
+function runNpm(args: string[], cwd: string, env?: NodeJS.ProcessEnv) {
+  return runNode([NPM_CLI, ...args], cwd, undefined, env);
 }
 
 function runBin(binPath: string, args: string[], cwd: string, input?: string) {
@@ -401,10 +407,43 @@ try {
     join(ROOT, 'research', 'stage1-recon', 'package.json'),
     join(actionSim, 'research', 'stage1-recon', 'package.json'),
   );
-  const actionCi = runNpm(['--prefix', actionSim, 'ci', '--omit=dev', '--ignore-scripts', '--prefer-offline'], work);
+  // Mirror action.yml isolated npm env (two distinct nonexistent config paths, safe across Linux/macOS/Windows)
+  const actionEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    NPM_CONFIG_USERCONFIG: join(actionSim, '.falsum-empty-userconfig'),
+    NPM_CONFIG_GLOBALCONFIG: join(actionSim, '.falsum-empty-globalconfig'),
+    NPM_CONFIG_ENGINE_STRICT: 'false',
+  };
+  delete actionEnv.npm_config_userconfig;
+  delete actionEnv.npm_config_globalconfig;
+  delete actionEnv.npm_config_registry;
+  delete actionEnv.NPM_CONFIG_REGISTRY;
+  const actionCi = runNpm(
+    [
+      '--prefix',
+      actionSim,
+      'ci',
+      '--omit=dev',
+      '--ignore-scripts',
+      '--registry=https://registry.npmjs.org/',
+      '--no-audit',
+      '--no-fund',
+      '--prefer-offline',
+    ],
+    work,
+    actionEnv,
+  );
   assert.equal(actionCi.status, 0, `action.yml npm ci --omit=dev failed:\n${actionCi.stderr}`);
   const actionRun = runNode(
-    ['--conditions=falsum-source', join(actionSim, 'packages/cli/src/bin.ts'), 'check', '--base', 'main', '--no-replay'],
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--conditions=falsum-source',
+      join(actionSim, 'packages/cli/src/bin.ts'),
+      'check',
+      '--base',
+      'main',
+      '--no-replay',
+    ],
     repo,
   );
   assert.equal(actionRun.status, 0, `Expected clean committed PR with --no-replay via action.yml path: ${actionRun.stderr}`);

@@ -248,7 +248,8 @@ interface TapBlockState {
   hasTestCodeFailure: boolean;
   hasExitCode: boolean;
   hasStack: boolean;
-  hasFault: boolean;
+  hasHardFault: boolean;
+  hasModuleErrorCode: boolean;
 }
 
 // Extract evidence incrementally. Only the diagnostic tail is bounded, so a
@@ -262,6 +263,7 @@ class Report {
   fault = false;
   moduleResolutionFault = false;
   hasAssertionFailure = false;
+  hasUserCodeTestFailure = false;
   failure = '';
   detail: ReplayFailure | undefined = undefined;
   tail = '';
@@ -276,6 +278,7 @@ class Report {
   private pendingTapTest = '';
   private tapBlock: TapBlockState | undefined;
   private inSpecFailureSummary = false;
+  private specHasEntryHeader = false;
   private specLocked = false;
   private specSeenStack = false;
   private specInErrorProps = false;
@@ -309,14 +312,25 @@ class Report {
   private commitTapBlock() {
     const b = this.tapBlock;
     this.tapBlock = undefined;
-    if (!b || b.isSubtestWrapper || b.hasFault) return;
-    if (!b.isLeaf && !b.hasExitCode && b.hasTestCodeFailure && b.hasStack && b.message) {
+    if (!b || b.isSubtestWrapper) return;
+    if (b.hasHardFault) {
+      this.fault = true;
+      return;
+    }
+    if (b.hasModuleErrorCode && !b.stackFile) {
+      this.moduleResolutionFault = true;
+      return;
+    }
+    if (!b.isLeaf && !b.hasExitCode && b.hasTestCodeFailure && b.hasStack && (b.message || b.errorName)) {
       b.isLeaf = true;
       const fallbackMsg =
-        b.errorName && !b.message.startsWith(b.errorName)
+        b.message && b.errorName && !b.message.startsWith(b.errorName)
           ? `${b.errorName}: ${b.message}`
-          : b.message;
-      this.failure ||= fallbackMsg.slice(0, 240);
+          : b.message ?? b.errorName ?? '';
+      if (fallbackMsg) this.failure ||= fallbackMsg.slice(0, 240);
+    }
+    if (b.isLeaf && b.stackFile) {
+      this.hasUserCodeTestFailure = true;
     }
     if (this.detail) return;
     if (!b.isLeaf && b.expected === undefined && b.actual === undefined && !b.message) return;
@@ -360,9 +374,9 @@ class Report {
     this.tail = (this.tail + '\n' + s).slice(-600);
 
     // Track structured TAP YAML diagnostic blocks (`not ok N` -> `  ---` ... `  ...`)
-    // strictly on stdout and scoped by exact YAML indentation so stderr warnings,
-    // multiline error messages inside `error: |-`, or `...` inside error bodies
-    // cannot prematurely close the block or spoof faults.
+    // strictly on stdout after a real TAP header (`TAP version N`) and scoped by exact
+    // YAML indentation so stderr warnings, multiline `error: |-` bodies, or `console.log`
+    // in non-TAP runners cannot prematurely close blocks or spoof faults.
     if (stream === 'stdout' && this.inTapYaml) {
       const indent = noAnsi.length - noAnsi.trimStart().length;
       if (indent === this.tapYamlIndent && s === '...') {
@@ -375,12 +389,19 @@ class Report {
         if (indent === this.tapYamlIndent) {
           this.tapBlockKey = '';
           if (
-            /^failureType: ['"](?:testTimeoutFailure|hookFailed|uncaughtException|cancelledByParent|unhandledRejection)|^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_PACKAGE_PATH_NOT_EXPORTED)/.test(
+            /^failureType: ['"](?:testTimeoutFailure|hookFailed|uncaughtException|cancelledByParent|unhandledRejection)/.test(
               s,
             )
           ) {
-            this.fault = true;
-            if (this.tapBlock) this.tapBlock.hasFault = true;
+            if (this.tapBlock) this.tapBlock.hasHardFault = true;
+            else this.fault = true;
+          } else if (
+            /^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_PACKAGE_PATH_NOT_EXPORTED)/.test(
+              s,
+            )
+          ) {
+            if (this.tapBlock) this.tapBlock.hasModuleErrorCode = true;
+            else this.moduleResolutionFault = true;
           }
           if (
             /^(?:code: ['"]ERR_ASSERTION|name: ['"](?:[A-Z]\w*Error|Error)|(?:Error:\s+)?expect\((?:received|locator)\))/.test(
@@ -388,7 +409,9 @@ class Report {
             )
           ) {
             this.failure ||= s.slice(0, 240);
-            if (/^code: ['"]ERR_ASSERTION/.test(s)) this.hasAssertionFailure = true;
+            if (/^(?:code: ['"]ERR_ASSERTION|(?:Error:\s+)?expect\((?:received|locator)\))/.test(s)) {
+              this.hasAssertionFailure = true;
+            }
             if (this.tapBlock) this.tapBlock.isLeaf = true;
           }
           if (this.tapBlock) {
@@ -460,7 +483,8 @@ class Report {
           hasTestCodeFailure: false,
           hasExitCode: false,
           hasStack: false,
-          hasFault: false,
+          hasHardFault: false,
+          hasModuleErrorCode: false,
         };
         this.awaitingTapYaml = false;
         return;
@@ -468,12 +492,13 @@ class Report {
       if (s.length > 0) this.awaitingTapYaml = false;
     }
 
-    if (stream === 'stdout' && /^TAP version \d+/.test(s)) {
+    if (stream === 'stdout' && /^TAP version \d+$/.test(noAnsi.trimEnd())) {
       this.sawTap = true;
     }
 
-    if (/^✖ failing tests:$/.test(s) && !this.sawTap && this.sawSpecFailSummary) {
+    if (stream === 'stdout' && /^✖ failing tests:$/.test(s) && !this.sawTap && this.sawSpecFailSummary) {
       this.inSpecFailureSummary = true;
+      this.specHasEntryHeader = false;
       this.failed = true;
       this.explicitSummaryFailed = true;
       return;
@@ -486,12 +511,12 @@ class Report {
     )
       this.passed = true;
     if (
-      /^(?:#|ℹ) fail 0$|^0 fail$|^Tests\s+\d+ passed\s*\(\d+\)$|^Tests:\s+(?:\d+ skipped,\s*)?\d+ passed,\s*\d+ total$/.test(
+      /^(?:#|ℹ) fail 0$|^0 fail$|^Tests\s+(?!.*\bfailed\b).*\b\d+ passed\b.*\(\d+\)$|^Tests:\s+(?!.*\bfailed\b).*\b\d+ passed,\s*\d+ total$/.test(
         s,
       )
     )
       this.explicitZeroFail = true;
-    if (/^ℹ fail [1-9]\d*$/.test(s)) this.sawSpecFailSummary = true;
+    if (stream === 'stdout' && /^ℹ fail [1-9]\d*$/.test(s)) this.sawSpecFailSummary = true;
     if (
       /^(?:#|ℹ) fail [1-9]\d*$|^[1-9]\d* fail$|^Tests?:?\s+[1-9]\d* failed|^[1-9]\d* failing\b/i.test(
         s,
@@ -508,9 +533,10 @@ class Report {
       this.empty = true;
 
     const tapFail =
-      stream === 'stdout' ? noAnsi.match(/^( {0,16})not ok \d+(?:\s*-\s*(.+))?$/) : null;
+      stream === 'stdout' && this.sawTap
+        ? noAnsi.match(/^( {0,64})not ok \d+(?:\s*-\s*(.+))?$/)
+        : null;
     if (tapFail) {
-      this.sawTap = true;
       this.failed = true;
       this.explicitSummaryFailed = true;
       this.awaitingTapYaml = true;
@@ -534,7 +560,7 @@ class Report {
     }
 
     // Node spec reporter structured failure summary (`✖ failing tests:`)
-    if (this.inSpecFailureSummary) {
+    if (this.inSpecFailureSummary && stream === 'stdout') {
       if (/^\s+/.test(noAnsi)) {
         if (/^at\s+/.test(s)) {
           this.specSeenStack = true;
@@ -546,27 +572,31 @@ class Report {
         }
         if (
           (this.specInErrorProps &&
+            !this.specBlock.stackFile &&
             /^code:\s*['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_PACKAGE_PATH_NOT_EXPORTED)['"]/.test(
               s,
             )) ||
           (!this.specSeenStack &&
+            !this.specHasEntryHeader &&
             /^Error\s+\[(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_PACKAGE_PATH_NOT_EXPORTED)\]:/.test(
               s,
             ))
         ) {
-          this.fault = true;
+          this.moduleResolutionFault = true;
         }
-        if (!this.specLocked) {
+        if (!this.specLocked && this.specHasEntryHeader) {
           if (!this.specBlock.stackFile && /^at\s+/.test(s)) {
             const loc = extractLocation(s, this.worktreeCwd);
             if (loc) {
               this.specBlock.stackFile = loc.file;
               if (loc.line !== undefined) this.specBlock.stackLine = loc.line;
+              this.hasUserCodeTestFailure = true;
             }
           }
           const mExp = s.match(/^expected:\s*(.+?),?$/);
           if (mExp && this.specBlock.expected === undefined) {
             this.specBlock.expected = unquoteYaml(mExp[1]!);
+            this.hasAssertionFailure = true;
           }
           const mAct = s.match(/^actual:\s*(.+?),?$/);
           if (mAct && this.specBlock.actual === undefined) {
@@ -579,6 +609,7 @@ class Report {
             )
           ) {
             this.specBlock.message = s;
+            this.failure ||= s.slice(0, 240);
             if (/^AssertionError\b/.test(s)) this.hasAssertionFailure = true;
           }
         }
@@ -587,6 +618,7 @@ class Report {
         this.specInErrorProps = false;
         const mTestAt = s.match(/^test at (.+?):(\d+):(\d+)$/);
         if (mTestAt) {
+          this.specHasEntryHeader = true;
           if (this.specBlock.test || this.specBlock.message) {
             this.specLocked = true;
           } else {
@@ -598,9 +630,12 @@ class Report {
           }
         } else {
           const mSpecName = s.match(/^✖\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?$/);
-          if (mSpecName && !this.specLocked) {
-            if (this.specBlock.test) this.specLocked = true;
-            else this.specBlock.test = mSpecName[1]!.trim();
+          if (mSpecName) {
+            this.specHasEntryHeader = true;
+            if (!this.specLocked) {
+              if (this.specBlock.test) this.specLocked = true;
+              else this.specBlock.test = mSpecName[1]!.trim();
+            }
           }
         }
       }
@@ -634,6 +669,7 @@ class Report {
       const vitestAssertion = s.match(/^AssertionError:\s*(.+)$/);
       if (vitestAssertion) {
         this.hasAssertionFailure = true;
+        this.failure ||= s.slice(0, 240);
         this.detail.message ||= cleanText(vitestAssertion[1]!, 200);
         const eq = vitestAssertion[1]!.match(
           /^expected (.+?) to (?:deeply |strictly )?(?:equal|be) (.+?)(?:\s*\/\/.*)?$/,
@@ -641,6 +677,15 @@ class Report {
         if (eq && this.detail.expected === undefined && this.detail.actual === undefined) {
           this.detail.actual = cleanText(eq[1]!, 80);
           this.detail.expected = cleanText(eq[2]!, 80);
+        }
+      } else {
+        const vitestErr = s.match(/^((?:[A-Z]\w*Error|Error)):\s*(.+)$/);
+        if (
+          vitestErr &&
+          !/^(?:Failed to resolve import|Cannot find module|Cannot find package)\b/.test(vitestErr[2]!)
+        ) {
+          this.failure ||= s.slice(0, 240);
+          this.detail.message ||= cleanText(s, 200);
         }
       }
       if (/^- Expected\b/.test(s) || /^\+ Received\b/.test(s)) {
@@ -658,6 +703,7 @@ class Report {
         if (loc) {
           this.detail.file = loc.file;
           if (loc.line !== undefined) this.detail.line = loc.line;
+          this.hasUserCodeTestFailure = true;
         }
       }
       if (/^Test Files\s+/.test(s)) {
@@ -669,7 +715,10 @@ class Report {
 
     const jestBullet = s.match(/^●\s+(.+)$/);
     if (jestBullet) {
-      if (this.inJestFailure) {
+      if (/^Test suite failed to run$/i.test(jestBullet[1]!.trim())) {
+        this.moduleResolutionFault = true;
+        this.inJestFailure = false;
+      } else if (this.inJestFailure) {
         this.jestLocked = true;
         this.inJestFailure = false;
       } else if (!this.jestLocked && !this.detail) {
@@ -697,29 +746,43 @@ class Report {
         if (loc) {
           this.detail.file = loc.file;
           if (loc.line !== undefined) this.detail.line = loc.line;
+          this.hasUserCodeTestFailure = true;
         }
       }
       if (!this.detail.message && /^(?:(?:Error|error):\s+)?expect\(received\)/.test(s)) {
         this.detail.message = cleanText(s, 200);
         this.hasAssertionFailure = true;
       }
+      if (this.inJestFailure && !this.detail.message) {
+        const jestErr = s.match(/^((?:[A-Z]\w*Error|Error)):\s*(.+)$/);
+        if (
+          jestErr &&
+          !/^(?:Failed to resolve import|Cannot find module|Cannot find package)\b/.test(jestErr[2]!)
+        ) {
+          this.failure ||= s.slice(0, 240);
+          this.detail.message = cleanText(s, 200);
+        }
+      }
       if (this.inBunFailure && /^error:\s+(.+)$/.test(s)) {
         const bunErr = s.match(/^error:\s+(.+)$/)!;
-        if (!/^(?:Failed to resolve import|Cannot find module|Cannot find package)\b/.test(bunErr[1]!)) {
-          this.failure ||= s.slice(0, 240);
-          this.detail.message ||= cleanText(bunErr[1]!, 200);
-        }
+        this.failure ||= s.slice(0, 240);
+        this.detail.message ||= cleanText(bunErr[1]!, 200);
       }
     }
 
-    // Detect missing-dependency / bundler resolution faults (e.g. Vitest/Jest/CJS when
-    // lockfile changed and workspace node_modules were not linked). Never set `this.failure`
-    // from these lines; classifyExit fails closed to INFRA_ERROR unless a real assertion failed.
+    // Detect missing-dependency / bundler resolution faults outside leaf test execution
+    // (e.g. Vitest/Jest/CJS when lockfile changed and workspace node_modules were not linked).
+    // classifyExit fails closed to INFRA_ERROR unless a real assertion or user-code test failed.
+    const inActiveTestFailure =
+      (this.inSpecFailureSummary && this.specHasEntryHeader) ||
+      this.inVitestFailure ||
+      this.inJestFailure ||
+      this.inBunFailure;
     const isModuleResolutionLine =
       /^(?:(?:Error|TypeError|error):\s+)?(?:Failed to resolve import|Cannot find module|Cannot find package)\b|^Test suite failed to run$|^(?:Error|TypeError)\s+\[(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_PACKAGE_PATH_NOT_EXPORTED)\]:/.test(
         s,
       );
-    if (isModuleResolutionLine) {
+    if (isModuleResolutionLine && !inActiveTestFailure) {
       this.moduleResolutionFault = true;
       return;
     }
@@ -752,7 +815,8 @@ function classifyExit(code: number | null, signal: NodeJS.Signals | null, report
       return infra('No clean passing base test report');
     return { verdict: 'PASS', reason: 'Base tests passed' };
   }
-  const unresolvedInfra = report.moduleResolutionFault && !report.hasAssertionFailure;
+  const unresolvedInfra =
+    report.moduleResolutionFault && !report.hasAssertionFailure && !report.hasUserCodeTestFailure;
   if (code === 1 && report.failed && report.failure && !report.fault && !unresolvedInfra) {
     return {
       verdict: 'CONTRACT_DRIFT',

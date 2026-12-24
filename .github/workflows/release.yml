@@ -37,14 +37,14 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.tag.outputs.tag }}
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
           fetch-depth: 0
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v7
         with:
           node-version: '24'
-          cache: 'npm'
+          package-manager-cache: false
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         run: |
@@ -103,6 +103,10 @@ jobs:
         run: |
           set -euo pipefail
           VER="$(node -p 'require("./package.json").version')"
+          DIST_TAG="latest"
+          if [[ "$VER" == *-* ]]; then
+            DIST_TAG="next"
+          fi
           for dir in packages/core packages/replay packages/cli packages/falsum; do
             NAME="$(node -p "require('./${dir}/package.json').name")"
             EXISTING="$(npm view "${NAME}@${VER}" version 2>/dev/null || true)"
@@ -110,8 +114,8 @@ jobs:
               echo "SKIP: ${NAME}@${VER} is already published on registry.npmjs.org"
               continue
             fi
-            echo "PUBLISH: ${NAME}@${VER} (${dir})"
-            (cd "$dir" && npm publish --provenance --access public)
+            echo "PUBLISH: ${NAME}@${VER} (${dir}, tag=${DIST_TAG})"
+            (cd "$dir" && npm publish --provenance --access public --tag "$DIST_TAG")
           done
 
       - name: Verify live packuments on registry.npmjs.org
@@ -119,26 +123,32 @@ jobs:
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
             const ver = JSON.parse(readFileSync("package.json", "utf8")).version;
+            const distTag = ver.includes("-") ? "next" : "latest";
             const pkgs = ["@falsum/core", "@falsum/replay", "@falsum/cli", "falsum"];
             for (let attempt = 1; attempt <= 20; attempt += 1) {
               const pending = [];
               for (const p of pkgs) {
-                const res = await fetch("https://registry.npmjs.org/" + encodeURIComponent(p));
+                const res = await fetch("https://registry.npmjs.org/" + encodeURIComponent(p), {
+                  headers: { "cache-control": "no-cache" },
+                });
                 if (!res.ok) {
                   pending.push(`${p} (HTTP ${res.status})`);
                   continue;
                 }
                 const doc = await res.json();
-                const latest = doc["dist-tags"]?.latest;
-                if (latest !== ver) pending.push(`${p} (latest=${latest ?? "none"})`);
+                const hasVer = Boolean(doc.versions?.[ver]);
+                const tagVer = doc["dist-tags"]?.[distTag];
+                if (!hasVer || tagVer !== ver) {
+                  pending.push(`${p} (hasVer=${hasVer}, ${distTag}=${tagVer ?? "none"})`);
+                }
               }
               if (!pending.length) {
-                console.log(`OK: All 4 packages live at latest=${ver} on registry.npmjs.org`);
+                console.log(`OK: All 4 packages live at ${distTag}=${ver} on registry.npmjs.org`);
                 process.exit(0);
               }
               console.log(`Attempt ${attempt}/20 waiting for npm staged index: ${pending.join(", ")}`);
               await new Promise((r) => setTimeout(r, 15000));
             }
-            console.error("Timed out waiting for all 4 packages to appear at latest=" + ver);
+            console.error(`Timed out waiting for all 4 packages to appear at ${distTag}=${ver}`);
             process.exit(1);
           '

@@ -1,7 +1,7 @@
 # Falsum (`⊥`) — Engineering Invariants & Agent Rules
 
 Deterministic test-integrity & anti-reward-hacking verifier for AI-authored code.
-Runtime baseline: **Node.js 24+ (ESM, TypeScript strict)**, **npm workspaces**, **Git**.
+Runtime baseline: **Node.js 22.18+ / 24+ (ESM, TypeScript strict; published npm packages `>= 22.12.0` LTS)**, **npm workspaces**, **Git**.
 
 ## 1. Hexagonal Workspace Layout
 

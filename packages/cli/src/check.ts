@@ -61,8 +61,22 @@ function policy(text: string) {
   };
 }
 
+const PURE_DOC_FILENAMES = new Set([
+  'license',
+  'license.md',
+  'license.txt',
+  'license.rst',
+  'notice',
+  'notice.md',
+  'notice.txt',
+  'authors',
+  'authors.md',
+  'authors.txt',
+  'codeowners',
+]);
+
 function isPureDocumentationPath(path: string): boolean {
-  if (!path || classify(path) === 'ci') return false;
+  if (!path || isSource(path) || classify(path) === 'ci') return false;
   const segments = path.toLowerCase().split('/');
   const name = segments.at(-1) ?? '';
   if (
@@ -86,12 +100,7 @@ function isPureDocumentationPath(path: string): boolean {
     name.endsWith('.markdown') ||
     name.endsWith('.rst') ||
     name.endsWith('.adoc') ||
-    name === 'license' ||
-    name.startsWith('license.') ||
-    name === 'notice' ||
-    name.startsWith('notice.') ||
-    name === 'authors' ||
-    name === 'codeowners'
+    PURE_DOC_FILENAMES.has(name)
   );
 }
 
