@@ -42,7 +42,7 @@ export {
   isAdvisoryTodoSkip,
   severityFor,
 };
-export type { RuleId, Severity, PolicyProfile, Finding, Receipt } from './receipt.ts';
+export type { RuleId, Severity, PolicyProfile, Finding, ReplayFailure, Receipt } from './receipt.ts';
 export type { Languages, Sources, Unit } from './ast.ts';
 
 export interface AnalyzeOptions {

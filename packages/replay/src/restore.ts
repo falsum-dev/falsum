@@ -139,6 +139,10 @@ function mount(dir: string, root: string, manifest: string, links: string[]) {
   links.push(dest);
 }
 
+export interface RestoreInfo {
+  lockfileChanged?: string;
+}
+
 export async function restore(
   dir: string,
   ancestor: string,
@@ -147,7 +151,7 @@ export async function restore(
   tests: string[],
   dependencyRoot: string,
   links: string[],
-) {
+): Promise<RestoreInfo> {
   const base = new Set(basePaths);
   const head = paths(dir, tip);
   const touched = git(dir, ['diff', '--no-renames', '--name-only', '-z', ancestor, tip, '--'])
@@ -186,8 +190,10 @@ export async function restore(
     base,
     manifests.filter((p) => changed.has(p)),
   );
-  if (touched.some((p) => lockfiles.has(basename(p).toLowerCase()))) return;
+  const changedLockfile = touched.find((p) => lockfiles.has(basename(p).toLowerCase()));
+  if (changedLockfile) return { lockfileChanged: changedLockfile };
   const root = realpathSync(dependencyRoot);
   for (const path of new Set(['package.json', ...manifests, ...restoredManifests]))
     mount(dir, root, path, links);
+  return {};
 }

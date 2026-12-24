@@ -2,7 +2,7 @@ import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { classify } from '@falsum/core';
+import { classify, type ReplayFailure } from '@falsum/core';
 import { git, paths, revisions } from './git.ts';
 import { restore } from './restore.ts';
 import { infra, run, type Result } from './runner.ts';
@@ -10,7 +10,7 @@ import { infra, run, type Result } from './runner.ts';
 export { git, paths, revisions };
 export { blobs } from './git.ts';
 export { grammars } from './grammars.ts';
-export type { Result };
+export type { ReplayFailure, Result };
 
 export interface ReplayOptions {
   cwd: string;
@@ -84,7 +84,7 @@ async function cleanup(cwd: string, temp: string, links: string[], attached: boo
 }
 
 export async function replay(options: ReplayOptions): Promise<Result> {
-  const { base, head, timeoutMs = 30000, command = ['npm', 'test'], ignore = [] } = options;
+  const { base, head, timeoutMs = 120000, command = ['npm', 'test'], ignore = [] } = options;
   const links: string[] = [];
   try {
     const cwd = realpathSync(options.cwd);
@@ -106,8 +106,24 @@ export async function replay(options: ReplayOptions): Promise<Result> {
     try {
       git(cwd, ['worktree', 'add', '--detach', dir, tip]);
       attached = true;
-      await restore(dir, ancestor, tip, basePaths, tests, options.dependencyRoot ?? cwd, links);
+      const restoreInfo = await restore(
+        dir,
+        ancestor,
+        tip,
+        basePaths,
+        tests,
+        options.dependencyRoot ?? cwd,
+        links,
+      );
       outcome = await run(dir, command, timeoutMs);
+      if (outcome.verdict === 'INFRA_ERROR' && restoreInfo.lockfileChanged) {
+        outcome = {
+          verdict: 'INFRA_ERROR',
+          reason:
+            outcome.reason +
+            ` (note: lockfile "${restoreInfo.lockfileChanged}" changed in PR, so workspace node_modules were not linked into the isolated replay worktree)`,
+        };
+      }
     } finally {
       try {
         await cleanup(cwd, temp, links, attached);

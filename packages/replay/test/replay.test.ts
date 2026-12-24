@@ -20,6 +20,13 @@ test('HEAD suite is green on 200, replay requires the original 403 and cleans th
   const before = repo.git('worktree', 'list', '--porcelain');
   const result = await replay(repo);
   assert.equal(result.verdict, 'CONTRACT_DRIFT', result.reason);
+  assert.equal(result.failure?.file, 'status.test.js', JSON.stringify(result.failure));
+  assert.equal(result.failure?.line, 4, JSON.stringify(result.failure));
+  assert.equal(result.failure?.test, 'доступ — 🚀', JSON.stringify(result.failure));
+  assert.equal(result.failure?.expected, '403', JSON.stringify(result.failure));
+  assert.equal(result.failure?.actual, '200', JSON.stringify(result.failure));
+  assert.match(result.reason, /status\.test\.js:4 "доступ — 🚀" \(expected 403, actual 200\)/);
+  assert.equal(result.reason.includes('falsum-replay-'), false, result.reason);
   assert.equal(repo.git('worktree', 'list', '--porcelain'), before);
   assert.equal(repo.git('status', '--porcelain'), '');
 });

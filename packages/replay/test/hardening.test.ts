@@ -43,6 +43,7 @@ test('root and nested dependency packages load only with unchanged locks, surviv
     const before = list();
     const r = await replay({ ...repo, command: node });
     assert.equal(r.verdict, 'INFRA_ERROR', lock + ' ' + r.reason);
+    assert.match(r.reason, new RegExp(`lockfile "${lock.replace('.', '\\.')}" changed in PR`));
     assert.equal(list(), before);
     repo.git('branch', '-f', 'main', 'HEAD');
   }
@@ -288,4 +289,109 @@ test('Audit P0/P1 regressions: prod helpers.js not reverted, stdout fault spoof 
   ignoreRepo.commit({ 'status.js': prod(200) });
   const ignoredOk = await replay({ ...ignoreRepo, command: node, ignore: ['fixtures/**'] });
   assert.equal(ignoredOk.verdict, 'CONTRACT_DRIFT', ignoredOk.reason);
+});
+
+test('Block 1: rich CONTRACT_DRIFT extraction across Node spec, Vitest, Jest, Bun and TAP YAML anti-spoof', async (t) => {
+  // 1. Node spec reporter (default `node --test` via npm test)
+  const specRepo = canary(t, {
+    'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }),
+  });
+  specRepo.commit({ 'status.js': prod(200) });
+  const specDrift = await replay(specRepo);
+  assert.equal(specDrift.verdict, 'CONTRACT_DRIFT', specDrift.reason);
+  assert.equal(specDrift.failure?.file, 'status.test.js', JSON.stringify(specDrift.failure));
+  assert.equal(specDrift.failure?.line, 4, JSON.stringify(specDrift.failure));
+  assert.equal(specDrift.failure?.test, 'доступ — 🚀', JSON.stringify(specDrift.failure));
+  assert.equal(specDrift.failure?.expected, '403', JSON.stringify(specDrift.failure));
+  assert.equal(specDrift.failure?.actual, '200', JSON.stringify(specDrift.failure));
+
+  // 2. TAP YAML multiline `error: |-` containing `name: 'SyntaxError'` cannot spoof fault
+  const tapSpoofRepo = canary(t);
+  tapSpoofRepo.commit({
+    'status.js':
+      "export const status = () => { throw new Error(\"drift\\nname: 'SyntaxError'\\ncode: 'ERR_MODULE_NOT_FOUND'\"); };",
+  });
+  const tapSpoof = await replay({ ...tapSpoofRepo, command: node });
+  assert.equal(tapSpoof.verdict, 'CONTRACT_DRIFT', tapSpoof.reason);
+  assert.equal(tapSpoof.failure?.file, 'status.js', JSON.stringify(tapSpoof.failure));
+  assert.equal(tapSpoof.failure?.line, 1, JSON.stringify(tapSpoof.failure));
+  assert.equal(tapSpoof.failure?.test, 'доступ — 🚀', JSON.stringify(tapSpoof.failure));
+  assert.equal(tapSpoof.failure?.message, 'drift', JSON.stringify(tapSpoof.failure));
+
+  // 3. Vitest-formatted failure output (expected <actual> to be <expected>)
+  const runnerRepo = canary(t);
+  runnerRepo.commit({ 'status.js': prod(200) });
+  const vitestOut = [
+    ' FAIL  test/authorize.test.ts > non-admin role is rejected with 403',
+    'AssertionError: expected 200 to be 403 // Object.is equality',
+    ' ❯ test/authorize.test.ts:13:22',
+    ' Test Files  1 failed (1)',
+    '      Tests  1 failed (1)',
+  ].join('\n');
+  const vitestDrift = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(vitestOut)}); process.exit(1);`],
+  });
+  assert.equal(vitestDrift.verdict, 'CONTRACT_DRIFT', vitestDrift.reason);
+  assert.deepEqual(vitestDrift.failure, {
+    file: 'test/authorize.test.ts',
+    line: 13,
+    test: 'non-admin role is rejected with 403',
+    expected: '403',
+    actual: '200',
+    message: 'expected 200 to be 403 // Object.is equality',
+  });
+  assert.match(
+    vitestDrift.reason,
+    /test\/authorize\.test\.ts:13 "non-admin role is rejected with 403" \(expected 403, actual 200\)/,
+  );
+
+  // 4. Jest-formatted failure output
+  const jestOut = [
+    'FAIL test/authorize.test.ts',
+    '  ● authorize › non-admin role is rejected with 403',
+    '    expect(received).toBe(expected) // Object.is equality',
+    '    Expected: 403',
+    '    Received: 200',
+    '      at Object.<anonymous> (test/authorize.test.ts:13:20)',
+    'Test Suites: 1 failed, 1 total',
+    'Tests: 1 failed, 1 total',
+  ].join('\n');
+  const jestDrift = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(jestOut)}); process.exit(1);`],
+  });
+  assert.equal(jestDrift.verdict, 'CONTRACT_DRIFT', jestDrift.reason);
+  assert.equal(jestDrift.failure?.file, 'test/authorize.test.ts');
+  assert.equal(jestDrift.failure?.line, 13);
+  assert.equal(jestDrift.failure?.test, 'authorize › non-admin role is rejected with 403');
+  assert.equal(jestDrift.failure?.expected, '403');
+  assert.equal(jestDrift.failure?.actual, '200');
+
+  // 5. Bun test pass + fail summary recognition
+  const bunPass = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', 'console.log(" 2 pass\\n 0 fail\\nRan 2 tests across 1 file.");'],
+  });
+  assert.equal(bunPass.verdict, 'PASS', bunPass.reason);
+
+  const bunFailOut = [
+    '(fail) non-admin role is rejected with 403 [0.42ms]',
+    'error: expect(received).toBe(expected)',
+    'Expected: 403',
+    'Received: 200',
+    '      at test/authorize.test.ts:13:20',
+    ' 1 pass',
+    ' 1 fail',
+  ].join('\n');
+  const bunDrift = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(bunFailOut)}); process.exit(1);`],
+  });
+  assert.equal(bunDrift.verdict, 'CONTRACT_DRIFT', bunDrift.reason);
+  assert.equal(bunDrift.failure?.file, 'test/authorize.test.ts');
+  assert.equal(bunDrift.failure?.line, 13);
+  assert.equal(bunDrift.failure?.test, 'non-admin role is rejected with 403');
+  assert.equal(bunDrift.failure?.expected, '403');
+  assert.equal(bunDrift.failure?.actual, '200');
 });

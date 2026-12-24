@@ -74,12 +74,25 @@ export function applyProfile(
   return findings.map((f) => ({ ...f, severity: severityFor(f, profile, blockRules) }));
 }
 
+export interface ReplayFailure {
+  test?: string;
+  file?: string;
+  line?: number;
+  expected?: string;
+  actual?: string;
+  message?: string;
+}
+
 export interface Receipt {
   schemaVersion: 'falsum.receipt.v1';
   verdict: 'PASS' | 'BLOCK' | 'INFRA_ERROR';
   findings: Finding[];
   errors: string[];
-  replay?: { verdict: 'PASS' | 'CONTRACT_DRIFT' | 'INFRA_ERROR' | 'SKIPPED'; reason: string };
+  replay?: {
+    verdict: 'PASS' | 'CONTRACT_DRIFT' | 'INFRA_ERROR' | 'SKIPPED';
+    reason: string;
+    failure?: ReplayFailure;
+  };
 }
 
 export function failure(error: unknown): Receipt {

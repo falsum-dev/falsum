@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './node-check.ts';
 import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
 import { failure, type Receipt } from '@falsum/core';

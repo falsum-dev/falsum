@@ -1,13 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import type { ReplayFailure } from '@falsum/core';
 import { cleanGitEnv } from './git.ts';
 
 export interface Result {
   verdict: 'PASS' | 'CONTRACT_DRIFT' | 'INFRA_ERROR' | 'SKIPPED';
   reason: string;
+  failure?: ReplayFailure;
 }
 
 export function infra(reason: unknown): Result {
@@ -98,6 +101,131 @@ function resolveCommand(cwd: string, exe: string, args: string[]) {
   return { file: exe, args };
 }
 
+function cleanText(raw: string, maxLen: number): string {
+  const collapsed = raw
+    .replaceAll(/[\x00-\x1f\x7f]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+  return collapsed.length > maxLen ? collapsed.slice(0, maxLen - 1) + '…' : collapsed;
+}
+
+function unquoteYaml(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replaceAll("''", "'");
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function relativizePath(rawPath: string, worktreeCwd: string): string | undefined {
+  let clean = unquoteYaml(rawPath).trim();
+  if (!clean || /[\x00-\x1f\x7f]/.test(clean)) return undefined;
+  if (clean.startsWith('file://')) {
+    try {
+      clean = fileURLToPath(clean);
+    } catch {
+      return undefined;
+    }
+  }
+  if (
+    clean.startsWith('node:') ||
+    clean.startsWith('internal/') ||
+    clean === '[eval]' ||
+    clean.includes('node_modules/') ||
+    clean.includes('node_modules\\')
+  ) {
+    return undefined;
+  }
+  const isAbs = isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean);
+  if (isAbs) {
+    let normPath = clean.replaceAll(/\\+/g, '/').replaceAll(/\/+/g, '/');
+    let normCwd = worktreeCwd.replaceAll(/\\+/g, '/').replaceAll(/\/+/g, '/').replace(/\/+$/, '');
+    if (win) {
+      if (!normPath.toLowerCase().startsWith(normCwd.toLowerCase() + '/')) return undefined;
+      normPath = normPath.slice(normCwd.length + 1);
+    } else {
+      const rel = relative(normCwd, normPath).replaceAll(/\\+/g, '/').replaceAll(/\/+/g, '/');
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+      normPath = rel;
+    }
+    if (!normPath || normPath.startsWith('..') || normPath.startsWith('node_modules/'))
+      return undefined;
+    return normPath;
+  }
+  const rel = clean.replaceAll(/\\+/g, '/').replaceAll(/\/+/g, '/').replace(/^\.\//, '');
+  if (!rel || rel.startsWith('..') || rel.startsWith('node_modules/')) return undefined;
+  return rel;
+}
+
+function extractLocation(
+  raw: string,
+  worktreeCwd: string,
+): { file: string; line?: number } | undefined {
+  const m = raw.match(
+    /((?:file:\/\/\/(?:[A-Za-z]:)?|[A-Za-z]:)?[^()\s'":]+):(\d+)(?::\d+)?/,
+  );
+  if (!m) return undefined;
+  const file = relativizePath(m[1]!, worktreeCwd);
+  if (!file) return undefined;
+  const line = Number(m[2]);
+  return Number.isSafeInteger(line) && line >= 1 ? { file, line } : { file };
+}
+
+function buildFailure(raw: {
+  test?: string;
+  file?: string;
+  line?: number;
+  expected?: string;
+  actual?: string;
+  message?: string;
+}): ReplayFailure | undefined {
+  const out: ReplayFailure = {};
+  if (raw.test) out.test = cleanText(raw.test, 160);
+  if (raw.file) out.file = raw.file;
+  if (raw.line !== undefined && Number.isSafeInteger(raw.line) && raw.line >= 1) out.line = raw.line;
+  if (raw.expected !== undefined && raw.expected.trim()) out.expected = cleanText(raw.expected, 80);
+  if (raw.actual !== undefined && raw.actual.trim()) out.actual = cleanText(raw.actual, 80);
+  if (raw.message) out.message = cleanText(raw.message, 200);
+  return Object.keys(out).length ? out : undefined;
+}
+
+function formatFailureReason(detail: ReplayFailure | undefined, fallback: string): string {
+  if (!detail) return 'Base test failed: ' + fallback;
+  const parts: string[] = [];
+  if (detail.file) {
+    parts.push(detail.line ? `${detail.file}:${detail.line}` : detail.file);
+  }
+  if (detail.test) parts.push(`"${detail.test}"`);
+  if (detail.expected !== undefined && detail.actual !== undefined) {
+    parts.push(`(expected ${detail.expected}, actual ${detail.actual})`);
+  } else if (detail.message) {
+    parts.push(parts.length ? '— ' + detail.message : detail.message);
+  }
+  if (!parts.length) return 'Base test failed: ' + fallback;
+  return 'Base test failed: ' + parts.join(' ');
+}
+
+interface TapBlockState {
+  test?: string;
+  locFile?: string;
+  locLine?: number;
+  stackFile?: string;
+  stackLine?: number;
+  expected?: string;
+  actual?: string;
+  message?: string;
+  errorName?: string;
+  isLeaf: boolean;
+  isSubtestWrapper: boolean;
+  hasTestCodeFailure: boolean;
+  hasExitCode: boolean;
+  hasStack: boolean;
+  hasFault: boolean;
+}
+
 // Extract evidence incrementally. Only the diagnostic tail is bounded, so a
 // verbose passing test cannot evict the first assertion failure.
 class Report {
@@ -108,10 +236,89 @@ class Report {
   empty = false;
   fault = false;
   failure = '';
+  detail: ReplayFailure | undefined = undefined;
   tail = '';
+  private readonly worktreeCwd: string;
   private awaitingTapYaml = false;
   private inTapYaml = false;
+  private tapYamlIndent = 0;
+  private tapBlockKey = '';
+  private pendingTapTest = '';
+  private tapBlock: TapBlockState | undefined;
   private inSpecFailureSummary = false;
+  private specLocked = false;
+  private specBlock: {
+    test?: string;
+    locFile?: string;
+    locLine?: number;
+    stackFile?: string;
+    stackLine?: number;
+    expected?: string;
+    actual?: string;
+    message?: string;
+  } = {};
+  private currentJestFile = '';
+  private inJestFailure = false;
+  private jestLocked = false;
+  private inVitestFailure = false;
+  private inVitestDiff = false;
+  private inBunFailure = false;
+
+  constructor(cwd: string) {
+    try {
+      this.worktreeCwd = realpathSync(cwd);
+    } catch {
+      this.worktreeCwd = resolve(cwd);
+    }
+  }
+
+  private commitTapBlock() {
+    const b = this.tapBlock;
+    this.tapBlock = undefined;
+    if (!b || b.isSubtestWrapper || b.hasFault) return;
+    if (!b.isLeaf && !b.hasExitCode && b.hasTestCodeFailure && b.hasStack && b.message) {
+      b.isLeaf = true;
+      const fallbackMsg =
+        b.errorName && !b.message.startsWith(b.errorName)
+          ? `${b.errorName}: ${b.message}`
+          : b.message;
+      this.failure ||= fallbackMsg.slice(0, 240);
+    }
+    if (this.detail) return;
+    if (!b.isLeaf && b.expected === undefined && b.actual === undefined && !b.message) return;
+    const file = b.stackFile ?? b.locFile;
+    const line = b.stackFile ? b.stackLine : b.locLine;
+    const msg =
+      b.message && b.errorName && !b.message.startsWith(b.errorName)
+        ? `${b.errorName}: ${b.message}`
+        : b.message ?? b.errorName;
+    const built = buildFailure({
+      ...(b.test ? { test: b.test } : {}),
+      ...(file ? { file } : {}),
+      ...(line !== undefined ? { line } : {}),
+      ...(b.expected !== undefined ? { expected: b.expected } : {}),
+      ...(b.actual !== undefined ? { actual: b.actual } : {}),
+      ...(msg ? { message: msg } : {}),
+    });
+    if (built) this.detail = built;
+  }
+
+  finalize() {
+    this.commitTapBlock();
+    if (!this.detail && (this.specBlock.test || this.specBlock.message || this.specBlock.expected)) {
+      const file = this.specBlock.stackFile ?? this.specBlock.locFile;
+      const line = this.specBlock.stackFile ? this.specBlock.stackLine : this.specBlock.locLine;
+      const built = buildFailure({
+        ...(this.specBlock.test ? { test: this.specBlock.test } : {}),
+        ...(file ? { file } : {}),
+        ...(line !== undefined ? { line } : {}),
+        ...(this.specBlock.expected !== undefined ? { expected: this.specBlock.expected } : {}),
+        ...(this.specBlock.actual !== undefined ? { actual: this.specBlock.actual } : {}),
+        ...(this.specBlock.message ? { message: this.specBlock.message } : {}),
+      });
+      if (built) this.detail = built;
+    }
+  }
 
   line(raw: string) {
     const noAnsi = raw.replaceAll(/\x1b\[[0-9;]*m/g, '').replace(/\r$/, '');
@@ -119,36 +326,106 @@ class Report {
     this.tail = (this.tail + '\n' + s).slice(-600);
 
     // Track structured TAP YAML diagnostic blocks (`not ok N` -> `  ---` ... `  ...`)
-    // and Node spec reporter failure summaries (`✖ failing tests:`) so arbitrary
-    // test/SUT stdout (`console.log("name: 'SyntaxError'")`) cannot spoof faults.
+    // scoped strictly by YAML indentation so multiline error messages inside `error: |-`
+    // or arbitrary test stdout (`console.log("name: 'SyntaxError'")`) cannot spoof faults.
     if (this.inTapYaml) {
       if (/^\s+\.\.\.$/.test(noAnsi)) {
         this.inTapYaml = false;
+        this.tapBlockKey = '';
+        this.commitTapBlock();
         return;
       }
       if (/^\s+/.test(noAnsi)) {
-        if (
-          /^failureType: ['"](?:testTimeoutFailure|hookFailed|uncaughtException|cancelledByParent|unhandledRejection)|^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)|^name: ['"]SyntaxError/.test(
-            s,
-          )
-        ) {
-          this.fault = true;
-        }
-        if (
-          /^(?:code: ['"]ERR_ASSERTION|name: ['"](?!SyntaxError['"])(?:[A-Z]\w*Error|Error)|(?:Error:\s+)?expect\((?:received|locator)\))/.test(
-            s,
-          )
-        ) {
-          this.failure ||= s.slice(0, 240);
+        const indent = noAnsi.length - noAnsi.trimStart().length;
+        if (indent === this.tapYamlIndent) {
+          this.tapBlockKey = '';
+          if (
+            /^failureType: ['"](?:testTimeoutFailure|hookFailed|uncaughtException|cancelledByParent|unhandledRejection)|^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)|^name: ['"]SyntaxError/.test(
+              s,
+            )
+          ) {
+            this.fault = true;
+            if (this.tapBlock) this.tapBlock.hasFault = true;
+          }
+          if (
+            /^(?:code: ['"]ERR_ASSERTION|name: ['"](?!SyntaxError['"])(?:[A-Z]\w*Error|Error)|(?:Error:\s+)?expect\((?:received|locator)\))/.test(
+              s,
+            )
+          ) {
+            this.failure ||= s.slice(0, 240);
+            if (this.tapBlock) this.tapBlock.isLeaf = true;
+          }
+          if (this.tapBlock) {
+            if (/^failureType:\s*['"]subtestsFailed['"]/.test(s)) {
+              this.tapBlock.isSubtestWrapper = true;
+            } else if (/^failureType:\s*['"]testCodeFailure['"]/.test(s)) {
+              this.tapBlock.hasTestCodeFailure = true;
+            } else if (/^exitCode:\s*\d+/.test(s)) {
+              this.tapBlock.hasExitCode = true;
+            } else if (/^name:\s*(.+)$/.test(s)) {
+              const nm = unquoteYaml(s.replace(/^name:\s*/, ''));
+              if (nm && nm !== 'SyntaxError') this.tapBlock.errorName = nm;
+            } else if (/^expected:\s*(.+)$/.test(s)) {
+              const val = s.replace(/^expected:\s*/, '');
+              if (val === '|-' || val === '|' || val === '>') this.tapBlockKey = 'expected';
+              else this.tapBlock.expected = unquoteYaml(val);
+            } else if (/^actual:\s*(.+)$/.test(s)) {
+              const val = s.replace(/^actual:\s*/, '');
+              if (val === '|-' || val === '|' || val === '>') this.tapBlockKey = 'actual';
+              else this.tapBlock.actual = unquoteYaml(val);
+            } else if (/^location:\s*(.+)$/.test(s)) {
+              const loc = extractLocation(unquoteYaml(s.replace(/^location:\s*/, '')), this.worktreeCwd);
+              if (loc) {
+                this.tapBlock.locFile = loc.file;
+                if (loc.line !== undefined) this.tapBlock.locLine = loc.line;
+              }
+            } else if (/^error:\s*(.+)$/.test(s)) {
+              const val = s.replace(/^error:\s*/, '');
+              if (val === '|-' || val === '|' || val === '>') this.tapBlockKey = 'error';
+              else this.tapBlock.message ||= unquoteYaml(val);
+            } else if (/^stack:\s*(?:\|-|\||>)/.test(s)) {
+              this.tapBlockKey = 'stack';
+              this.tapBlock.hasStack = true;
+            }
+          }
+        } else if (indent > this.tapYamlIndent && this.tapBlock && s) {
+          // Inside a YAML block scalar (`error: |-`, `stack: |-`, etc.): NEVER set `this.fault`.
+          if (this.tapBlockKey === 'error' && !this.tapBlock.message) {
+            this.tapBlock.message = s;
+          } else if (this.tapBlockKey === 'expected' && this.tapBlock.expected === undefined) {
+            this.tapBlock.expected = s;
+          } else if (this.tapBlockKey === 'actual' && this.tapBlock.actual === undefined) {
+            this.tapBlock.actual = s;
+          } else if (this.tapBlockKey === 'stack' && !this.tapBlock.stackFile) {
+            const loc = extractLocation(s, this.worktreeCwd);
+            if (loc) {
+              this.tapBlock.stackFile = loc.file;
+              if (loc.line !== undefined) this.tapBlock.stackLine = loc.line;
+            }
+          }
         }
         return;
       }
       this.inTapYaml = false;
+      this.tapBlockKey = '';
+      this.commitTapBlock();
     }
 
     if (this.awaitingTapYaml) {
-      if (/^\s+---$/.test(noAnsi)) {
+      const mDash = noAnsi.match(/^(\s+)---$/);
+      if (mDash) {
         this.inTapYaml = true;
+        this.tapYamlIndent = mDash[1]!.length;
+        this.tapBlockKey = '';
+        this.tapBlock = {
+          ...(this.pendingTapTest ? { test: this.pendingTapTest } : {}),
+          isLeaf: false,
+          isSubtestWrapper: false,
+          hasTestCodeFailure: false,
+          hasExitCode: false,
+          hasStack: false,
+          hasFault: false,
+        };
         this.awaitingTapYaml = false;
         return;
       }
@@ -163,40 +440,191 @@ class Report {
     }
 
     if (
-      /^(?:#|ℹ) pass [1-9]\d*$|^(?:Tests?:?\s+)?(?:.*[,|]\s*)?[1-9]\d* (?:passed|passing)\b/i.test(
+      /^(?:#|ℹ) pass [1-9]\d*$|^[1-9]\d* pass$|^(?:Tests?:?\s+)?(?:.*[,|]\s*)?[1-9]\d* (?:passed|passing)\b/i.test(
         s,
       )
     )
       this.passed = true;
-    if (/^(?:#|ℹ) fail 0$/.test(s)) this.explicitZeroFail = true;
-    if (/^(?:#|ℹ) fail [1-9]\d*$|^Tests?:?\s+[1-9]\d* failed|^[1-9]\d* failing\b/i.test(s)) {
+    if (/^(?:#|ℹ) fail 0$|^0 fail$/.test(s)) this.explicitZeroFail = true;
+    if (
+      /^(?:#|ℹ) fail [1-9]\d*$|^[1-9]\d* fail$|^Tests?:?\s+[1-9]\d* failed|^[1-9]\d* failing\b/i.test(
+        s,
+      )
+    ) {
       this.failed = true;
       this.explicitSummaryFailed = true;
     }
     if (
-      /^1\.\.0$|^(?:#|ℹ) (tests|pass) 0$|^No test (files|suites) found|^No tests (found|were run)/i.test(
+      /^1\.\.0$|^(?:#|ℹ) (tests|pass) 0$|^Ran 0 tests\b|^No test (files|suites) found|^No tests (found|were run)/i.test(
         s,
       )
     )
       this.empty = true;
-    if (/^not ok \d+/.test(s)) {
+
+    const tapFail = s.match(/^not ok \d+(?:\s*-\s*(.+))?$/);
+    if (tapFail) {
       this.failed = true;
       this.explicitSummaryFailed = true;
       this.awaitingTapYaml = true;
-    } else if (/^(?:✖ |FAIL\s|× |❯ )/.test(s)) {
-      this.failed = true;
+      this.pendingTapTest = tapFail[1]?.trim() ?? '';
+    } else {
+      const bunFail = s.match(/^\(fail\)\s+(.+?)(?:\s+\[[\d.]+m?s\])?$/);
+      if (bunFail) {
+        this.failed = true;
+        this.explicitSummaryFailed = true;
+        this.inBunFailure = true;
+        if (!this.detail) this.detail = buildFailure({ test: bunFail[1]! });
+      } else if (/^(?:✖ |FAIL\s|× |❯ )/.test(s)) {
+        this.failed = true;
+      }
     }
 
-    if (this.inSpecFailureSummary && /^\s+/.test(noAnsi)) {
-      if (
-        /^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)|^name: ['"]SyntaxError/.test(s)
-      ) {
-        this.fault = true;
+    // Node spec reporter structured failure summary (`✖ failing tests:`)
+    if (this.inSpecFailureSummary) {
+      if (/^\s+/.test(noAnsi)) {
+        if (
+          /^code: ['"](?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)|^name: ['"]SyntaxError/.test(s)
+        ) {
+          this.fault = true;
+        }
+        if (!this.specLocked) {
+          if (!this.specBlock.stackFile && /^at\s+/.test(s)) {
+            const loc = extractLocation(s, this.worktreeCwd);
+            if (loc) {
+              this.specBlock.stackFile = loc.file;
+              if (loc.line !== undefined) this.specBlock.stackLine = loc.line;
+            }
+          }
+          const mExp = s.match(/^expected:\s*(.+?),?$/);
+          if (mExp && this.specBlock.expected === undefined) {
+            this.specBlock.expected = unquoteYaml(mExp[1]!);
+          }
+          const mAct = s.match(/^actual:\s*(.+?),?$/);
+          if (mAct && this.specBlock.actual === undefined) {
+            this.specBlock.actual = unquoteYaml(mAct[1]!);
+          }
+          if (
+            !this.specBlock.message &&
+            /^(?!SyntaxError\b)(?!Error\s+\[ERR_MODULE_NOT_FOUND\])(?:[A-Z]\w*Error|Error)(?:\s+\[.*?\])?:/.test(
+              s,
+            )
+          ) {
+            this.specBlock.message = s;
+          }
+        }
+      } else {
+        const mTestAt = s.match(/^test at (.+?):(\d+):(\d+)$/);
+        if (mTestAt) {
+          if (this.specBlock.test || this.specBlock.message) {
+            this.specLocked = true;
+          } else {
+            const loc = extractLocation(`${mTestAt[1]}:${mTestAt[2]}:${mTestAt[3]}`, this.worktreeCwd);
+            if (loc) {
+              this.specBlock.locFile = loc.file;
+              if (loc.line !== undefined) this.specBlock.locLine = loc.line;
+            }
+          }
+        } else {
+          const mSpecName = s.match(/^✖\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?$/);
+          if (mSpecName && !this.specLocked) {
+            if (this.specBlock.test) this.specLocked = true;
+            else this.specBlock.test = mSpecName[1]!.trim();
+          }
+        }
+      }
+    }
+
+    // Vitest & Jest failure structure (`CI=1 NO_COLOR=1`)
+    const vitestFail = s.match(/^FAIL\s+(.+?)\s+>\s+(.+)$/);
+    if (vitestFail) {
+      this.inVitestFailure = true;
+      this.inVitestDiff = false;
+      if (!this.detail) {
+        const f = relativizePath(vitestFail[1]!, this.worktreeCwd);
+        this.detail = buildFailure({
+          ...(f ? { file: f } : {}),
+          test: vitestFail[2]!,
+        });
+      }
+    } else {
+      const jestFile = s.match(/^FAIL\s+([^\s\[].*?)(?:\s+\[\s*.+\s*\])?$/);
+      if (jestFile && !s.includes(' > ')) {
+        const f = relativizePath(jestFile[1]!, this.worktreeCwd);
+        if (f) this.currentJestFile = f;
+      }
+    }
+
+    if (this.inVitestFailure && this.detail) {
+      const vitestAssertion = s.match(/^AssertionError:\s*(.+)$/);
+      if (vitestAssertion) {
+        this.detail.message ||= cleanText(vitestAssertion[1]!, 200);
+        const eq = vitestAssertion[1]!.match(
+          /^expected (.+?) to (?:deeply |strictly )?(?:equal|be) (.+?)(?:\s*\/\/.*)?$/,
+        );
+        if (eq && this.detail.expected === undefined && this.detail.actual === undefined) {
+          this.detail.actual = cleanText(eq[1]!, 80);
+          this.detail.expected = cleanText(eq[2]!, 80);
+        }
+      }
+      if (/^- Expected\b/.test(s) || /^\+ Received\b/.test(s)) {
+        this.inVitestDiff = true;
+      } else if (this.inVitestDiff) {
+        if (s.startsWith('- ') && this.detail.expected === undefined) {
+          this.detail.expected = cleanText(s.slice(2), 80);
+        } else if (s.startsWith('+ ') && this.detail.actual === undefined) {
+          this.detail.actual = cleanText(s.slice(2), 80);
+        }
+      }
+      const vitestLoc = s.match(/^❯\s+(.+?):(\d+):\d+$/);
+      if (vitestLoc && this.detail.line === undefined) {
+        const loc = extractLocation(`${vitestLoc[1]}:${vitestLoc[2]}:1`, this.worktreeCwd);
+        if (loc) {
+          this.detail.file = loc.file;
+          if (loc.line !== undefined) this.detail.line = loc.line;
+        }
+      }
+      if (/^Test Files\s+/.test(s)) {
+        this.inVitestFailure = false;
+        this.inVitestDiff = false;
+      }
+    }
+
+    const jestBullet = s.match(/^●\s+(.+)$/);
+    if (jestBullet) {
+      if (this.inJestFailure) {
+        this.jestLocked = true;
+        this.inJestFailure = false;
+      } else if (!this.jestLocked && !this.detail) {
+        this.inJestFailure = true;
+        this.detail = buildFailure({
+          ...(this.currentJestFile ? { file: this.currentJestFile } : {}),
+          test: jestBullet[1]!,
+        });
+      }
+    } else if (/^Test Suites:/.test(s)) {
+      this.inJestFailure = false;
+      this.jestLocked = true;
+    }
+
+    if ((this.inJestFailure || this.inBunFailure) && this.detail) {
+      const mExp = s.match(/^Expected(?:\s+\w+)?:\s*(.+)$/);
+      if (mExp && this.detail.expected === undefined) this.detail.expected = cleanText(mExp[1]!, 80);
+      const mRec = s.match(/^Received(?:\s+\w+)?:\s*(.+)$/);
+      if (mRec && this.detail.actual === undefined) this.detail.actual = cleanText(mRec[1]!, 80);
+      if (!this.detail.line && /^at\s+/.test(s)) {
+        const loc = extractLocation(s, this.worktreeCwd);
+        if (loc) {
+          this.detail.file = loc.file;
+          if (loc.line !== undefined) this.detail.line = loc.line;
+        }
+      }
+      if (!this.detail.message && /^(?:(?:Error|error):\s+)?expect\(received\)/.test(s)) {
+        this.detail.message = cleanText(s, 200);
       }
     }
 
     if (
-      /^(?:(?:Error:\s+)?expect\((?:received|locator)\)|(?:# )?SyntaxError: .*does not provide an export named)/.test(
+      /^(?:(?:Error|error):\s+)?expect\((?:received|locator)\)|^(?:# )?SyntaxError: .*does not provide an export named/.test(
         s,
       )
     ) {
@@ -213,6 +641,7 @@ class Report {
 }
 
 function classifyExit(code: number | null, signal: NodeJS.Signals | null, report: Report): Result {
+  report.finalize();
   if (signal || code === null) return infra('Runner terminated by ' + String(signal));
   if (code === 0) {
     const failedOnZero = report.explicitSummaryFailed || (report.failed && !report.explicitZeroFail);
@@ -221,7 +650,11 @@ function classifyExit(code: number | null, signal: NodeJS.Signals | null, report
     return { verdict: 'PASS', reason: 'Base tests passed' };
   }
   if (code === 1 && report.failed && report.failure && !report.fault) {
-    return { verdict: 'CONTRACT_DRIFT', reason: 'Base test failed: ' + report.failure };
+    return {
+      verdict: 'CONTRACT_DRIFT',
+      reason: formatFailureReason(report.detail, report.failure),
+      ...(report.detail ? { failure: report.detail } : {}),
+    };
   }
   return infra('Runner exited ' + code + ': ' + report.tail.trim());
 }
@@ -264,7 +697,7 @@ export async function run(
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const report = new Report();
+    const report = new Report(cwd);
     capture(child.stdout, report);
     capture(child.stderr, report);
     const timeout = infra('Runner timeout after ' + timeoutMs + 'ms');
