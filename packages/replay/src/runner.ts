@@ -10,13 +10,17 @@ import { cleanGitEnv } from './git.ts';
 export interface Result {
   verdict: 'PASS' | 'CONTRACT_DRIFT' | 'INFRA_ERROR' | 'SKIPPED';
   reason: string;
+  command?: string[];
+  hint?: string;
   failure?: ReplayFailure;
 }
 
-export function infra(reason: unknown): Result {
+export function infra(reason: unknown, extra?: { command?: string[]; hint?: string }): Result {
   return {
     verdict: 'INFRA_ERROR',
     reason: reason instanceof Error ? reason.message : String(reason),
+    ...(extra?.command ? { command: extra.command } : {}),
+    ...(extra?.hint ? { hint: extra.hint } : {}),
   };
 }
 
@@ -67,9 +71,12 @@ function shimTarget(path: string): string {
 }
 
 function resolveCommand(cwd: string, exe: string, args: string[]) {
-  const name = basename(exe).replace(/\.cmd$/i, '');
+  const name = basename(exe).replace(/\.(?:cmd|exe)$/i, '');
   const lowerName = name.toLowerCase();
-  const bare = name === exe || exe.toLowerCase() === lowerName + '.cmd';
+  const bare =
+    name === exe ||
+    exe.toLowerCase() === lowerName + '.cmd' ||
+    exe.toLowerCase() === lowerName + '.exe';
   const js = (script: string) => ({ file: process.execPath, args: [script, ...args] });
   if (bare && (lowerName === 'npm' || lowerName === 'npx')) {
     const bundled = join(
@@ -99,6 +106,21 @@ function resolveCommand(cwd: string, exe: string, args: string[]) {
     if (win && isRegularFile(path + '.cmd')) return js(shimTarget(path + '.cmd'));
   }
   return { file: exe, args };
+}
+
+// Strip monorepo task-runner line prefixes (`@scope/pkg:test: ` from turbo,
+// `packages/core test: ` from pnpm -r) without touching error/test prefixes.
+function stripMonorepoTaskPrefix(s: string): string {
+  const turbo = s.match(/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?:\s+(.+)$/);
+  if (turbo) {
+    const head = s.slice(0, s.indexOf(':'));
+    if (!/^(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|FAIL|PASS|Tests?|Test)$/i.test(head)) {
+      return turbo[1]!.trim();
+    }
+  }
+  const pnpmR = s.match(/^(?:(?:packages|apps|libs|modules|workspaces)\/[A-Za-z0-9._/-]+|\.)\s+[A-Za-z0-9._:-]+:\s+(.+)$/);
+  if (pnpmR) return pnpmR[1]!.trim();
+  return s;
 }
 
 function cleanText(raw: string, maxLen: number): string {
@@ -266,7 +288,6 @@ class Report {
   hasUserCodeTestFailure = false;
   failure = '';
   detail: ReplayFailure | undefined = undefined;
-  tail = '';
   private readonly worktreeCwd: string;
   private sawTap = false;
   private sawSpecFailSummary = false;
@@ -368,10 +389,32 @@ class Report {
     }
   }
 
+  tailLines: string[] = [];
+
+  get tail(): string {
+    const nonNoise = this.tailLines.filter((l) => !/^npm warn\b/i.test(l));
+    const source = nonNoise.length ? nonNoise : this.tailLines;
+    const chosen: string[] = [];
+    let len = 0;
+    for (let i = source.length - 1; i >= 0; i -= 1) {
+      const line = source[i]!;
+      const add = chosen.length ? line.length + 1 : line.length;
+      if (chosen.length && len + add > 900) break;
+      chosen.push(line.length > 300 ? line.slice(0, 299) + '…' : line);
+      len += add;
+      if (chosen.length >= 20) break;
+    }
+    return chosen.reverse().join('\n');
+  }
+
   line(raw: string, stream: 'stdout' | 'stderr' = 'stdout') {
     const noAnsi = raw.replaceAll(/\x1b\[[0-9;]*m/g, '').replaceAll('\r', ' ');
-    const s = noAnsi.trim();
-    this.tail = (this.tail + '\n' + s).slice(-600);
+    const rawTrimmed = noAnsi.trim();
+    if (rawTrimmed) {
+      this.tailLines.push(rawTrimmed);
+      if (this.tailLines.length > 40) this.tailLines.shift();
+    }
+    const s = this.sawTap || this.inSpecFailureSummary ? rawTrimmed : stripMonorepoTaskPrefix(rawTrimmed);
 
     // Track structured TAP YAML diagnostic blocks (`not ok N` -> `  ---` ... `  ...`)
     // strictly on stdout after a real TAP header (`TAP version N`) and scoped by exact
@@ -868,7 +911,10 @@ export async function run(
     const report = new Report(cwd);
     capture(child.stdout, report, 'stdout');
     capture(child.stderr, report, 'stderr');
-    const timeout = infra('Runner timeout after ' + timeoutMs + 'ms');
+    const timeout = infra('Runner timeout after ' + timeoutMs + 'ms', {
+      command: [...command],
+      hint: 'Increase timeoutMs in .falsum.toml (default 120000ms) or point command to unit tests only.',
+    });
     let grace: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       grace = setTimeout(() => {
@@ -882,13 +928,28 @@ export async function run(
     child.once('error', (error) => {
       if (!grace) {
         clearTimeout(timer);
-        finish(infra(error));
+        const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+        finish(
+          infra(error, {
+            command: [...command],
+            ...(code === 'ENOENT'
+              ? {
+                  hint: `Test runner binary "${exe}" was not found on PATH. Install "${exe}" or set command = [...] in .falsum.toml.`,
+                }
+              : {}),
+          }),
+        );
       }
     });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       clearTimeout(grace);
-      finish(grace ? timeout : classifyExit(code, signal, report));
+      if (grace) {
+        finish(timeout);
+        return;
+      }
+      const res = classifyExit(code, signal, report);
+      finish({ ...res, command: [...command] });
     });
   });
 }

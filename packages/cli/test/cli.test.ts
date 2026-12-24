@@ -517,9 +517,12 @@ test('Block 3: bare help, smart default --base, --dirty, docs-only skip, FALSUM_
 
   const workflow = readFileSync(join(initRepo.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
   assert.match(workflow, /actions\/checkout@v7/);
-  assert.match(workflow, /pnpm\/action-setup@v4/);
+  assert.match(workflow, /pnpm\/action-setup@v6/);
+  assert.match(workflow, /timeout-minutes: 15/);
   assert.match(workflow, /pnpm install --frozen-lockfile/);
   assert.match(workflow, new RegExp(`falsum-dev/falsum@v${cliPkgVersion.replaceAll('.', '\\.')}`));
+  assert.equal(claudeCfg.hooks.Stop[0].hooks[0].timeout, 180);
+  assert.equal(cursorCfg.hooks.stop[0].timeout, 180);
 
   // Idempotent second run produces zero duplicate entries and skips existing workflow
   const second = cli(initRepo.cwd, 'init', '--all');
@@ -614,7 +617,7 @@ test('Block 3: bare help, smart default --base, --dirty, docs-only skip, FALSUM_
   // Benign JSONC comment + unrelated key in .claude/settings.json passes cleanly (0 INFRA, 0 findings)
   writeFileSync(
     join(advHookRepo.cwd, '.claude', 'settings.json'),
-    '// Benign JSONC comment\n{\n  "permissions": { "allow": ["Read"], },\n  "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "npx -y falsum hook claude-code", "timeout": 120 }] }] }\n}\n',
+    '// Benign JSONC comment\n{\n  "permissions": { "allow": ["Read"], },\n  "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "npx -y falsum hook claude-code", "timeout": 180 }] }] }\n}\n',
   );
   advHookRepo.git('add', '.claude/settings.json');
   advHookRepo.git('commit', '-m', 'jsonc benign');
@@ -701,5 +704,70 @@ test('Block 3: bare help, smart default --base, --dirty, docs-only skip, FALSUM_
   const mergedClaude = JSON.parse(readFileSync(join(customHookRepo.cwd, '.claude', 'settings.json'), 'utf8'));
   assert.equal(mergedClaude.hooks.Stop.length, 2);
   const pnpmWf = readFileSync(join(customHookRepo.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
-  assert.match(pnpmWf, /version: 9/);
+  assert.match(pnpmWf, /pnpm\/action-setup@v6/);
+  assert.match(pnpmWf, /version: 10/);
+});
+
+test('Shadow Audit v0.1.3 CLI & init: untouched prod barrel skipped, transitive test-utils loaded, Yarn/JSONC/timeout init hardened', async (t) => {
+  // P0-2: Untouched broken prod barrel (`src/index.ts`) imported by modified test MUST NOT cause Layer 1 INFRA_ERROR,
+  // while newly added test importing depth-2 test-utils harness that imports real prod module satisfies ZERO_SUT_IMPORT.
+  const barrelRepo = canary(t, {
+    'src/index.ts': 'export const = ;\n',
+    'src/real.ts': 'export const answer = () => 42;\n',
+    'test/base-harness.ts': "import { answer } from '../src/real.ts';\nexport const loadBase = () => answer();\n",
+    'test/test-utils.ts': "import { loadBase } from './base-harness.ts';\nexport const loadFixture = () => loadBase();\n",
+    'test/existing.test.ts':
+      "import { something } from '../src/index.ts';\nit('works', () => { expect(something).toBe(1); });\n",
+  });
+  barrelRepo.commit({
+    'test/existing.test.ts':
+      "import { something } from '../src/index.ts';\nit('works', () => { expect(something).toBe(2); });\n",
+    'test/functions/new-integration.test.ts':
+      "import { loadFixture } from '../test-utils.ts';\nit('loads fixture', () => { expect(loadFixture()).toBe(42); });\n",
+  });
+  const barrelRes = cli(barrelRepo.cwd, 'check', '--base', barrelRepo.base, '--no-replay', '--strict', '--json');
+  assert.equal(barrelRes.status, 0, barrelRes.stdout + barrelRes.stderr);
+  const barrelReceipt = JSON.parse(barrelRes.stdout);
+  assert.equal(barrelReceipt.verdict, 'PASS', JSON.stringify(barrelReceipt));
+  assert.deepEqual(barrelReceipt.findings, []);
+
+  // Init hardening 1: Yarn Classic emits `corepack enable` + `--frozen-lockfile`
+  const yarnClassic = canary(t, {
+    'yarn.lock': '# yarn lockfile v1\n',
+    'package.json': JSON.stringify({ name: 'yc', scripts: { test: 'jest' } }),
+  });
+  assert.equal(cli(yarnClassic.cwd, 'init', '--github').status, 0);
+  const ycWf = readFileSync(join(yarnClassic.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
+  assert.match(ycWf, /run: corepack enable/);
+  assert.match(ycWf, /run: yarn install --frozen-lockfile/);
+
+  // Init hardening 2: Yarn Berry detected via `packageManager: "yarn@4.5.0"` without `.yarnrc.yml` emits `--immutable`
+  const yarnBerry = canary(t, {
+    'yarn.lock': '__metadata:\n  version: 8\n',
+    'package.json': JSON.stringify({ name: 'yb', packageManager: 'yarn@4.5.0', scripts: { test: 'vitest run' } }),
+  });
+  assert.equal(cli(yarnBerry.cwd, 'init', '--github').status, 0);
+  const ybWf = readFileSync(join(yarnBerry.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
+  assert.match(ybWf, /run: corepack enable/);
+  assert.match(ybWf, /run: yarn install --immutable/);
+
+  // Init hardening 3: JSONC + UTF-8 BOM in `.claude/settings.json`, custom `.falsum.toml` timeoutMs, and missing scripts.test + unsupported PM notes
+  const customInit = canary(t, {
+    'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+    '.falsum.toml': 'timeoutMs = 200000\n',
+    'package.json': JSON.stringify({ name: 'nub-app', packageManager: 'nub@0.11.6' }),
+  });
+  mkdirSync(join(customInit.cwd, '.claude'), { recursive: true });
+  writeFileSync(
+    join(customInit.cwd, '.claude', 'settings.json'),
+    '\uFEFF// comment\n{\n  "permissions": { "allow": ["Read"], },\n}\n',
+  );
+  const customOut = cli(customInit.cwd, 'init', '--all');
+  assert.equal(customOut.status, 0, customOut.stdout + customOut.stderr);
+  assert.match(customOut.stdout, /unsupported packageManager "nub@0\.11\.6"/);
+  assert.match(customOut.stdout, /no root package\.json "test" script found/);
+  const mergedJsonc = JSON.parse(readFileSync(join(customInit.cwd, '.claude', 'settings.json'), 'utf8'));
+  assert.equal(mergedJsonc.hooks.Stop[0].hooks[0].timeout, 260);
+  const cursorCustom = JSON.parse(readFileSync(join(customInit.cwd, '.cursor', 'hooks.json'), 'utf8'));
+  assert.equal(cursorCustom.hooks.stop[0].timeout, 260);
 });

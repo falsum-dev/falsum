@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { basename } from 'node:path';
+import { isSource, moduleKey } from '@falsum/core';
 
 const GIT_ENV_OVERRIDES = [
   'GIT_DIR',
@@ -116,4 +118,42 @@ export function blobs(cwd: string, ref: string, files: string[]) {
     offset = end + 1;
   }
   return result;
+}
+
+export function helperStems(modulePaths: Iterable<string>): string[] {
+  const stems = new Set<string>();
+  for (const p of modulePaths) {
+    if (!isSource(p)) continue;
+    const stem = basename(moduleKey(p));
+    if (stem) stems.add(stem);
+    if (/^index\.[^.]+$/i.test(basename(p))) {
+      for (const token of ["'.'", '"."', "'..'", '".."', "'./'", '"./"', "'../'", '"../"']) {
+        stems.add(token);
+      }
+    }
+  }
+  return [...stems];
+}
+
+export function candidateCallers(
+  cwd: string,
+  ancestor: string,
+  unchangedTests: string[],
+  stems: string[],
+): string[] {
+  if (!unchangedTests.length || !stems.length) return [];
+  const allowed = new Set(unchangedTests);
+  const args = ['grep', '-l', '-z', '-F'];
+  for (const s of stems) args.push('-e', s);
+  args.push(ancestor);
+  try {
+    return git(cwd, args)
+      .split('\0')
+      .filter(Boolean)
+      .map((entry) => entry.slice(ancestor.length + 1))
+      .filter((path) => allowed.has(path));
+  } catch (err) {
+    if (err && typeof err === 'object' && 'status' in err && err.status === 1) return [];
+    throw err;
+  }
 }

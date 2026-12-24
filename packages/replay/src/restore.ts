@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, isAbsolute } from 'node:path';
 import { classify, dependencies, isSource, moduleKey } from '@falsum/core';
-import { blobs, git, paths } from './git.ts';
+import { blobs, candidateCallers, git, helperStems, paths } from './git.ts';
 import { grammars } from './grammars.ts';
 
 const lockfiles = new Set([
@@ -61,7 +61,8 @@ function helperPath(file: string) {
 }
 
 // A relative import alone cannot distinguish a helper from the implementation.
-// Use the base tree for both import resolution and the assertion evidence.
+// Evaluate touched non-test candidates FIRST so unrelated untouched tests are never parsed
+// on normal production PRs; only grep-matched callers are parsed when a touched helper exists.
 async function localHelpers(
   cwd: string,
   ancestor: string,
@@ -71,13 +72,19 @@ async function localHelpers(
 ) {
   const candidates = touched.filter((path) => isSource(path) && !testAsset(path));
   if (!candidates.length) return [];
-  const languages = await grammars();
-  const scan = (files: string[]) =>
-    dependencies(languages, [], { old: blobs(cwd, ancestor, files), new: new Map() });
-  const imports = scan(tests).old;
-  const local = candidates.filter((path) => imports.has(moduleKey(path)));
-  const assertions = scan(local.filter((path) => base.has(path))).assertionModules;
-  return local.filter((path) => assertions.has(path) || helperPath(path));
+  const pathHelpers = new Set(candidates.filter((path) => helperPath(path)));
+  const nonPathBase = candidates.filter((path) => !pathHelpers.has(path) && base.has(path));
+  let languages: Awaited<ReturnType<typeof grammars>> | undefined;
+  const loadLanguages = async () => (languages ??= await grammars());
+  const scan = async (files: string[]) =>
+    dependencies(await loadLanguages(), [], { old: blobs(cwd, ancestor, files), new: new Map() });
+  const assertions = nonPathBase.length ? (await scan(nonPathBase)).assertionModules : new Set<string>();
+  const potential = candidates.filter((path) => pathHelpers.has(path) || assertions.has(path));
+  if (!potential.length) return [];
+  const matchedTests = candidateCallers(cwd, ancestor, tests, helperStems(potential));
+  if (!matchedTests.length) return [];
+  const imports = (await scan(matchedTests)).old;
+  return potential.filter((path) => imports.has(moduleKey(path)));
 }
 
 const PINNED_MANIFEST_KEYS = [
@@ -251,6 +258,7 @@ function isPureNpmWorkspaceVersionBump(
 
 export interface RestoreInfo {
   lockfileChanged?: string;
+  mountedCount: number;
 }
 
 export async function restore(
@@ -305,9 +313,10 @@ export async function restore(
       lockfiles.has(basename(p).toLowerCase()) &&
       !isPureNpmWorkspaceVersionBump(dir, ancestor, tip, p),
   );
-  if (changedLockfile) return { lockfileChanged: changedLockfile };
+  if (changedLockfile) return { lockfileChanged: changedLockfile, mountedCount: 0 };
   const root = realpathSync(dependencyRoot);
+  const beforeLinks = links.length;
   for (const path of new Set(['package.json', ...manifests, ...restoredManifests]))
     mount(dir, root, path, links);
-  return {};
+  return { mountedCount: links.length - beforeLinks };
 }

@@ -3,12 +3,11 @@ import { unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
 import { classify, type ReplayFailure } from '@falsum/core';
-import { git, paths, revisions } from './git.ts';
+import { blobs, candidateCallers, git, helperStems, paths, revisions } from './git.ts';
 import { restore } from './restore.ts';
 import { infra, run, type Result } from './runner.ts';
 
-export { git, paths, revisions };
-export { blobs } from './git.ts';
+export { blobs, candidateCallers, git, helperStems, paths, revisions };
 export { grammars } from './grammars.ts';
 export type { ReplayFailure, Result };
 
@@ -83,8 +82,81 @@ async function cleanup(cwd: string, temp: string, links: string[], attached: boo
   }
 }
 
+type AllowedPm = 'bun' | 'pnpm' | 'yarn' | 'npm';
+
+interface RootManifest {
+  packageManager?: string;
+  scripts?: Record<string, unknown>;
+}
+
+function readAncestorManifest(cwd: string, ancestor: string, basePaths: string[]): RootManifest | null {
+  if (!basePaths.includes('package.json')) return null;
+  try {
+    const raw = blobs(cwd, ancestor, ['package.json']).get('package.json');
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as RootManifest;
+  } catch {
+    return null;
+  }
+}
+
+function detectMergeBasePm(
+  basePaths: string[],
+  manifest: RootManifest | null,
+): { pm: AllowedPm; source: string } {
+  const baseSet = new Set(basePaths);
+  if (baseSet.has('bun.lock') || baseSet.has('bun.lockb')) return { pm: 'bun', source: 'bun.lock' };
+  if (baseSet.has('pnpm-lock.yaml')) return { pm: 'pnpm', source: 'pnpm-lock.yaml' };
+  if (baseSet.has('yarn.lock')) return { pm: 'yarn', source: 'yarn.lock' };
+  if (baseSet.has('package-lock.json') || baseSet.has('npm-shrinkwrap.json')) {
+    return { pm: 'npm', source: 'package-lock.json' };
+  }
+  const pmField = typeof manifest?.packageManager === 'string' ? manifest.packageManager.trim() : '';
+  for (const allowed of ['bun', 'pnpm', 'yarn', 'npm'] as const) {
+    if (pmField.startsWith(allowed + '@')) return { pm: allowed, source: `packageManager "${pmField}"` };
+  }
+  return { pm: 'npm', source: 'default' };
+}
+
+function missingTestScriptHint(
+  pm: AllowedPm,
+  manifest: RootManifest | null,
+  basePaths: string[],
+): string {
+  const scripts = manifest?.scripts && typeof manifest.scripts === 'object' ? manifest.scripts : {};
+  const testScripts = Object.keys(scripts)
+    .filter((k) => k.startsWith('test:') && typeof scripts[k] === 'string' && scripts[k].trim())
+    .sort()
+    .slice(0, 4);
+  if (testScripts.length) {
+    const example =
+      pm === 'yarn'
+        ? ['yarn', testScripts[0]!]
+        : [pm, 'run', testScripts[0]!];
+    return `Set command = ${JSON.stringify(example)} in .falsum.toml (found root scripts: ${testScripts.join(', ')}).`;
+  }
+  const hasWorkspaceManifests = basePaths.some((p) => p !== 'package.json' && p.endsWith('/package.json'));
+  if (hasWorkspaceManifests && pm === 'pnpm') {
+    return 'Monorepo root has no "test" script. Set command = ["pnpm", "-r", "test"] (or a workspace filter) in .falsum.toml.';
+  }
+  return 'Add a "test" script in package.json or set command = [...] in .falsum.toml.';
+}
+
+function usesDefaultTestScript(cmd: readonly string[]): AllowedPm | null {
+  const exe = (cmd[0] ?? '').toLowerCase().replace(/\.(?:cmd|exe)$/i, '');
+  if ((exe === 'npm' || exe === 'pnpm' || exe === 'yarn') && cmd[1] === 'test' && cmd.length === 2) {
+    return exe;
+  }
+  if (exe === 'bun' && cmd[1] === 'run' && cmd[2] === 'test' && cmd.length === 3) {
+    return 'bun';
+  }
+  return null;
+}
+
 export async function replay(options: ReplayOptions): Promise<Result> {
-  const { base, head, timeoutMs = 120000, command = ['npm', 'test'], ignore = [] } = options;
+  const { base, head, timeoutMs = 120000, ignore = [] } = options;
   const links: string[] = [];
   try {
     const cwd = realpathSync(options.cwd);
@@ -94,11 +166,27 @@ export async function replay(options: ReplayOptions): Promise<Result> {
       p !== '.falsum.toml' && ignore.some((glob) => posix.matchesGlob(p, glob));
     const tests = basePaths.filter((p) => classify(p) === 'test' && !isIgnored(p));
     if (!tests.length) return { verdict: 'SKIPPED', reason: 'No tests at merge base' };
-    if (['npm', 'npm.cmd'].includes((command[0] ?? '').toLowerCase()) && command[1] === 'test') {
-      const pkg = JSON.parse(git(cwd, ['show', ancestor + ':package.json']));
-      if (typeof pkg.scripts?.test !== 'string' || !pkg.scripts.test.trim())
-        throw new Error('Missing npm test script at merge base');
+
+    const manifest = readAncestorManifest(cwd, ancestor, basePaths);
+    const detected = detectMergeBasePm(basePaths, manifest);
+    const hasRootTestScript =
+      typeof manifest?.scripts?.test === 'string' && manifest.scripts.test.trim().length > 0;
+    const command: readonly string[] = options.command?.length
+      ? options.command
+      : detected.pm === 'bun'
+        ? hasRootTestScript
+          ? ['bun', 'run', 'test']
+          : ['bun', 'test']
+        : [detected.pm, 'test'];
+
+    const scriptPm = usesDefaultTestScript(command);
+    if (scriptPm && !hasRootTestScript) {
+      return infra(`Missing ${scriptPm} test script at merge base`, {
+        command: [...command],
+        hint: missingTestScriptHint(scriptPm, manifest, basePaths),
+      });
     }
+
     const temp = mkdtempSync(join(realpathSync(tmpdir()), 'falsum-replay-'));
     const dir = join(temp, 'tree');
     let attached = false;
@@ -116,13 +204,36 @@ export async function replay(options: ReplayOptions): Promise<Result> {
         links,
       );
       outcome = await run(dir, command, timeoutMs);
-      if (outcome.verdict === 'INFRA_ERROR' && restoreInfo.lockfileChanged) {
-        outcome = {
-          verdict: 'INFRA_ERROR',
-          reason:
-            outcome.reason +
-            ` (note: lockfile "${restoreInfo.lockfileChanged}" changed in PR, so workspace node_modules were not linked into the isolated replay worktree)`,
-        };
+      if (outcome.verdict === 'INFRA_ERROR') {
+        if (restoreInfo.lockfileChanged) {
+          const lockNote = `lockfile "${restoreInfo.lockfileChanged}" changed in PR, so workspace node_modules were not linked into the isolated replay worktree`;
+          outcome = {
+            ...outcome,
+            reason: `${outcome.reason} (note: ${lockNote})`,
+            hint: outcome.hint ?? `Re-install dependencies or verify in CI where ${restoreInfo.lockfileChanged} is installed cleanly.`,
+          };
+        } else if (!outcome.hint && !options.command?.length && /\bENOENT\b/.test(outcome.reason)) {
+          outcome = {
+            ...outcome,
+            hint: `Detected "${detected.pm}" from merge-base ${detected.source}, but "${detected.pm}" is not installed on PATH. Install ${detected.pm} or set command = [...] in .falsum.toml.`,
+          };
+        } else if (
+          !outcome.hint &&
+          process.platform === 'win32' &&
+          scriptPm &&
+          typeof manifest?.scripts?.test === 'string' &&
+          /^(?:\.\/|sh\s+|bash\s+)/.test(manifest.scripts.test.trim())
+        ) {
+          outcome = {
+            ...outcome,
+            hint: `Root test script "${manifest.scripts.test.trim()}" requires a POSIX shell on Windows. Run in Linux/WSL/CI or point command in .falsum.toml to the underlying JS test runner.`,
+          };
+        } else if (!outcome.hint && restoreInfo.mountedCount === 0) {
+          outcome = {
+            ...outcome,
+            hint: 'No node_modules directory was found to link into the replay worktree. Run your package manager install before running falsum check.',
+          };
+        }
       }
     } finally {
       try {

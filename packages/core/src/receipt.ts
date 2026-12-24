@@ -91,6 +91,8 @@ export interface Receipt {
   replay?: {
     verdict: 'PASS' | 'CONTRACT_DRIFT' | 'INFRA_ERROR' | 'SKIPPED';
     reason: string;
+    command?: string[];
+    hint?: string;
     failure?: ReplayFailure;
   };
 }

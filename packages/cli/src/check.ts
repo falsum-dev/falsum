@@ -1,10 +1,11 @@
-import { basename, posix } from 'node:path';
+import { posix } from 'node:path';
 import { parse } from 'smol-toml';
 import {
   ALL_RULES,
   analyze,
   classify,
   dependencies,
+  failure,
   isSource,
   moduleKey,
   parseDiff,
@@ -13,7 +14,15 @@ import {
   type Receipt,
   type RuleId,
 } from '@falsum/core';
-import { blobs, git, grammars, paths, replay } from '@falsum/replay';
+import {
+  blobs,
+  candidateCallers,
+  git,
+  grammars,
+  helperStems,
+  paths,
+  replay,
+} from '@falsum/replay';
 import type { Revision } from './repository.ts';
 
 export type { Revision };
@@ -26,7 +35,7 @@ function policy(text: string) {
   const {
     ignore = [],
     replay = true,
-    command = ['npm', 'test'],
+    command,
     timeoutMs = 120000,
     profile = 'default',
     block = [],
@@ -40,8 +49,7 @@ function policy(text: string) {
   if (
     !strings(ignore) ||
     typeof replay !== 'boolean' ||
-    !strings(command) ||
-    !command.length ||
+    (command !== undefined && (!strings(command) || !command.length)) ||
     typeof timeoutMs !== 'number' ||
     !Number.isSafeInteger(timeoutMs) ||
     timeoutMs < 1 ||
@@ -54,7 +62,7 @@ function policy(text: string) {
   return {
     ignore,
     replay,
-    command,
+    ...(command ? { command } : {}),
     timeoutMs,
     profile: profile as PolicyProfile,
     block: block as RuleId[],
@@ -110,37 +118,49 @@ function hasReplayRelevantChanges(allChanges: FileDiff[]): boolean {
   );
 }
 
-function helperStems(modulePaths: Iterable<string>): string[] {
-  const stems = new Set<string>();
-  for (const p of modulePaths) {
-    if (!isSource(p)) continue;
-    const stem = basename(moduleKey(p));
-    if (stem) stems.add(stem);
-    if (/^index\.[^.]+$/i.test(basename(p))) {
-      for (const token of ["'.'", '"."', "'..'", '".."', "'./'", '"./"', "'../'", '"../"']) {
-        stems.add(token);
-      }
-    }
-  }
-  return [...stems];
+const ASSERTION_TOKENS = ['expect', 'assert', 'strictEqual', 'deepStrictEqual', 'deepEqual'] as const;
+const TEST_FRAMEWORK_TOKENS = [
+  'vitest',
+  'jest',
+  'mocha',
+  'chai',
+  'sinon',
+  'ava',
+  'tap',
+  'uvu',
+  'playwright',
+  'cypress',
+  'bun:test',
+  '@vitest/',
+  '@jest/',
+  '@testing-library/',
+  'node:assert',
+  'assert/strict',
+] as const;
+const HELPER_SEGMENTS = new Set([
+  'helper',
+  'helpers',
+  'test-helpers',
+  'test-utils',
+  'testhelpers',
+  'testutils',
+  'fixtures',
+  '__fixtures__',
+  'support',
+  'test-support',
+]);
+
+function isHelperLikePath(path: string): boolean {
+  if (classify(path) === 'test') return true;
+  return moduleKey(path)
+    .toLowerCase()
+    .split('/')
+    .some((seg) => HELPER_SEGMENTS.has(seg) || seg.endsWith('.helper') || seg.endsWith('.helpers'));
 }
 
-function candidateCallers(cwd: string, ancestor: string, unchangedTests: string[], stems: string[]) {
-  if (!unchangedTests.length || !stems.length) return [];
-  const allowed = new Set(unchangedTests);
-  const args = ['grep', '-l', '-z', '-F'];
-  for (const s of stems) args.push('-e', s);
-  args.push(ancestor);
-  try {
-    return git(cwd, args)
-      .split('\0')
-      .filter(Boolean)
-      .map((entry) => entry.slice(ancestor.length + 1))
-      .filter((path) => allowed.has(path));
-  } catch (err) {
-    if (err && typeof err === 'object' && 'status' in err && err.status === 1) return [];
-    throw err;
-  }
+function isUntouchedAssertionHelper(path: string, blob: string): boolean {
+  if (!ASSERTION_TOKENS.some((tok) => blob.includes(tok))) return false;
+  return isHelperLikePath(path) || TEST_FRAMEWORK_TOKENS.some((tok) => blob.includes(tok));
 }
 
 export interface CheckOptions {
@@ -160,78 +180,127 @@ export async function check(
     strict = false,
     allowContractDrift = false,
   } = typeof options === 'boolean' ? { noReplay: options } : options;
-  const basePaths = paths(cwd, ancestor);
-  const config = '.falsum.toml';
-  const pinned = policy(
-    basePaths.includes(config) ? blobs(cwd, ancestor, [config]).get(config)! : '',
-  );
-  const patch = git(cwd, [
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '--no-color',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    '-M',
-    '-C',
-    ancestor,
-    tip,
-    '--',
-  ]);
-  const ignored = (path: string) =>
-    path !== config && pinned.ignore.some((glob) => posix.matchesGlob(path, glob));
-  const allChanges = parseDiff(patch);
-  const changes = allChanges.filter((f) => !ignored(f.path) || !ignored(f.oldPath));
-  const sources = { old: new Map<string, string>(), new: new Map<string, string>() };
-  const sides = ['old', 'new'] as const;
-  for (const side of sides) {
-    const old = side === 'old';
-    const names = changes
-      .filter((f) => f.status !== (old ? 'added' : 'removed'))
-      .map((f) => (old ? f.oldPath : f.path))
-      .filter((p) => isSource(p) || classify(p) === 'ci');
-    sources[side] = blobs(cwd, old ? ancestor : tip, names);
-  }
-  const languages = await grammars();
-  const imports = dependencies(languages, changes, sources);
-  // Only an edit to an exported assertion helper needs a reverse lookup.
-  // Prefilter with Git fixed-string grep so unrelated untouched tests are not parsed.
-  if (imports.checkCallers) {
-    const touched = new Set(changes.flatMap((f) => [f.path, f.oldPath]));
-    const unchanged = basePaths.filter(
-      (p) => classify(p) === 'test' && !ignored(p) && !touched.has(p),
+
+  let pinned: ReturnType<typeof policy>;
+  let allChanges: FileDiff[];
+  let result: Receipt;
+  try {
+    const basePaths = paths(cwd, ancestor);
+    const config = '.falsum.toml';
+    pinned = policy(
+      basePaths.includes(config) ? blobs(cwd, ancestor, [config]).get(config)! : '',
     );
-    const callers = candidateCallers(
-      cwd,
+    const patch = git(cwd, [
+      '-c',
+      'core.quotePath=false',
+      'diff',
+      '--no-color',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      '-M',
+      '-C',
       ancestor,
-      unchanged,
-      helperStems(imports.changedAssertionModules),
-    );
-    for (const [path, blob] of blobs(cwd, ancestor, callers)) {
-      sources.old.set(path, blob);
-      sources.new.set(path, blob);
+      tip,
+      '--',
+    ]);
+    const ignored = (path: string) =>
+      path !== config && pinned.ignore.some((glob) => posix.matchesGlob(path, glob));
+    allChanges = parseDiff(patch);
+    const changes = allChanges.filter((f) => !ignored(f.path) || !ignored(f.oldPath));
+    const sources = { old: new Map<string, string>(), new: new Map<string, string>() };
+    const sides = ['old', 'new'] as const;
+    for (const side of sides) {
+      const old = side === 'old';
+      const names = changes
+        .filter((f) => f.status !== (old ? 'added' : 'removed'))
+        .map((f) => (old ? f.oldPath : f.path))
+        .filter((p) => isSource(p) || classify(p) === 'ci');
+      sources[side] = blobs(cwd, old ? ancestor : tip, names);
     }
-  }
-  for (const side of sides) {
-    if (!imports[side].size) continue;
-    const old = side === 'old';
-    const helpers = (old ? basePaths : paths(cwd, tip)).filter(
-      (path) =>
-        isSource(path) &&
-        !ignored(path) &&
-        !sources[side].has(path) &&
-        imports[side].has(moduleKey(path)),
+    const languages = await grammars();
+    const imports = dependencies(languages, changes, sources);
+    // Only an edit to an exported assertion helper needs a reverse lookup.
+    // Prefilter with Git fixed-string grep so unrelated untouched tests are not parsed.
+    if (imports.checkCallers) {
+      const touched = new Set(changes.flatMap((f) => [f.path, f.oldPath]));
+      const unchanged = basePaths.filter(
+        (p) => classify(p) === 'test' && !ignored(p) && !touched.has(p),
+      );
+      const callers = candidateCallers(
+        cwd,
+        ancestor,
+        unchanged,
+        helperStems(imports.changedAssertionModules),
+      );
+      for (const [path, blob] of blobs(cwd, ancestor, callers)) {
+        sources.old.set(path, blob);
+        sources.new.set(path, blob);
+      }
+    }
+    const hasAddedTest = changes.some(
+      (f) =>
+        (f.status === 'added' || (f.status === 'renamed' && classify(f.oldPath) !== 'test')) &&
+        classify(f.path) === 'test',
     );
-    for (const [path, blob] of blobs(cwd, old ? ancestor : tip, helpers))
-      sources[side].set(path, blob);
+    const tipPaths = imports.new.size ? paths(cwd, tip) : [];
+    for (const side of sides) {
+      if (!imports[side].size) continue;
+      const old = side === 'old';
+      const rev = old ? ancestor : tip;
+      const revPaths = old ? basePaths : tipPaths;
+      const candidates = revPaths.filter(
+        (path) =>
+          isSource(path) &&
+          !ignored(path) &&
+          !sources[side].has(path) &&
+          imports[side].has(moduleKey(path)),
+      );
+      const loadedTestHarnesses: [string, string][] = [];
+      for (const [path, blob] of blobs(cwd, rev, candidates)) {
+        if (isUntouchedAssertionHelper(path, blob)) {
+          sources[side].set(path, blob);
+        } else if (!old && hasAddedTest && classify(path) === 'test') {
+          sources[side].set(path, blob);
+          loadedTestHarnesses.push([path, blob]);
+        }
+      }
+      // Bounded depth-3 transitive resolution for untouched local test harnesses (`../test-utils.ts`)
+      // on newly added tests so `FALSUM_ZERO_SUT_IMPORT` sees transitively imported SUTs without
+      // dragging untouched production entrypoints into Layer 1 AST parsing.
+      if (!old && hasAddedTest && loadedTestHarnesses.length) {
+        let frontier = loadedTestHarnesses;
+        for (let depth = 0; depth < 2 && frontier.length; depth += 1) {
+          const hopDeps = dependencies(languages, [], {
+            old: new Map(),
+            new: new Map(frontier),
+          });
+          const nextCandidates = revPaths.filter(
+            (path) =>
+              isSource(path) &&
+              classify(path) === 'test' &&
+              !ignored(path) &&
+              !sources.new.has(path) &&
+              hopDeps.new.has(moduleKey(path)),
+          );
+          if (!nextCandidates.length) break;
+          frontier = [];
+          for (const [path, blob] of blobs(cwd, rev, nextCandidates)) {
+            sources.new.set(path, blob);
+            frontier.push([path, blob]);
+          }
+        }
+      }
+    }
+    const effectiveProfile: PolicyProfile = strict || pinned.profile === 'strict' ? 'strict' : 'default';
+    result = analyze(languages, changes, sources, {
+      profile: effectiveProfile,
+      block: pinned.block,
+    });
+  } catch (err) {
+    return failure(err);
   }
-  const effectiveProfile: PolicyProfile = strict || pinned.profile === 'strict' ? 'strict' : 'default';
-  const result = analyze(languages, changes, sources, {
-    profile: effectiveProfile,
-    block: pinned.block,
-  });
   if (result.verdict !== 'PASS' || noReplay || !pinned.replay) return result;
   if ((hook || allChanges.length > 0) && !hasReplayRelevantChanges(allChanges)) {
     result.replay = { verdict: 'SKIPPED', reason: 'No code or config changes to replay' };
@@ -242,7 +311,7 @@ export async function check(
     dependencyRoot,
     base: ancestor,
     head: tip,
-    command: pinned.command,
+    ...(pinned.command ? { command: pinned.command } : {}),
     timeoutMs: pinned.timeoutMs,
     ignore: pinned.ignore,
   });

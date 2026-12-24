@@ -127,9 +127,15 @@ export function formatGitHubAnnotations(result: Receipt): string {
   }
 
   for (const err of result.errors) {
+    const withHint =
+      result.replay?.verdict === 'INFRA_ERROR' &&
+      result.replay.hint &&
+      err === result.replay.reason
+        ? `${compactSingleLine(err)} — Hint: ${compactSingleLine(result.replay.hint)}`
+        : compactSingleLine(err);
     errors.push({
       title: 'Falsum: INFRA_ERROR',
-      message: compactSingleLine(err),
+      message: withHint,
     });
   }
 
@@ -153,6 +159,7 @@ export function formatGitHubSummary(result: Receipt, version: string): string {
     '',
     `- **Static AST & Config Gate:** ${blockers} blocking, ${warns} advisory`,
     `- **Base-Test Replay:** ${replayStatus}`,
+    ...(result.replay?.hint ? [`- **Hint:** ${escapeMdCell(result.replay.hint)}`] : []),
   ];
 
   const rows: string[] = [];

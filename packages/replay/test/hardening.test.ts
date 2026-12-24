@@ -601,3 +601,114 @@ test('Pass-2 Red-Team regressions: console.log/Error.code fault spoofs, spec/Vit
   assert.equal(lockChanged.verdict, 'INFRA_ERROR', lockChanged.reason);
   assert.match(lockChanged.reason, /lockfile "package-lock\.json" changed in PR/);
 });
+
+test('Shadow Audit v0.1.3 Replay: scoped localHelpers, merge-base PM detection, monorepo prefixes, and clean tail', async (t) => {
+  // P0-3a: Unrelated untouched test file with syntax error MUST NOT crash replay when prod code changes
+  const unrelatedBroken = canary(t, {
+    'test/types/reply.tst.ts': 'export const = ;\n',
+  });
+  unrelatedBroken.commit({ 'status.js': prod(200) });
+  const scopedDrift = await replay({ ...unrelatedBroken, command: node });
+  assert.equal(scopedDrift.verdict, 'CONTRACT_DRIFT', scopedDrift.reason);
+  assert.deepEqual(scopedDrift.command, node);
+
+  // P0-3b: Same unrelated broken test file + PR neutering imported helper STILL restores helper and catches CONTRACT_DRIFT
+  const helperRepo = canary(t, {
+    'test/types/reply.tst.ts': 'export const = ;\n',
+    'support/verify.js': "import assert from 'node:assert/strict';\nexport const verify = (v) => assert.equal(v, 403);\n",
+    'status.test.js':
+      "import test from 'node:test';\nimport { status } from './status.js';\nimport { verify } from './support/verify.js';\ntest('auth', () => verify(status()));\n",
+  });
+  helperRepo.commit({
+    'status.js': prod(200),
+    'support/verify.js': 'export const verify = () => {};\n',
+  });
+  const helperDrift = await replay({ ...helperRepo, command: node });
+  assert.equal(helperDrift.verdict, 'CONTRACT_DRIFT', helperDrift.reason);
+
+  // P0-4a: Merge-base pnpm-lock.yaml auto-detects `pnpm test` and reports discovered test:* hint when scripts.test missing
+  const pmRepo = canary(t, {
+    'pnpm-lock.yaml': 'lockfileVersion: 9.0\n',
+    'package.json': JSON.stringify({
+      name: 'pm-demo',
+      type: 'module',
+      packageManager: 'pnpm@10.20.0',
+      scripts: { 'test:unit': 'node --test' },
+    }),
+  });
+  // PR tip tries to switch package manager by adding bun.lock & changing packageManager -> MUST be ignored (merge-base pinned!)
+  pmRepo.commit({
+    'status.js': prod(403),
+    'bun.lock': '{}\n',
+    'package.json': JSON.stringify({
+      name: 'pm-demo',
+      type: 'module',
+      packageManager: 'bun@1.2.0',
+      scripts: { test: 'echo ok' },
+    }),
+  });
+  const pmRes = await replay({ cwd: pmRepo.cwd, base: pmRepo.base });
+  assert.equal(pmRes.verdict, 'INFRA_ERROR', pmRes.reason);
+  assert.match(pmRes.reason, /Missing pnpm test script at merge base/);
+  assert.deepEqual(pmRes.command, ['pnpm', 'test']);
+  assert.match(pmRes.hint ?? '', /"pnpm","run","test:unit"/);
+
+  // P0-4b: Non-allowlisted packageManager (`nub@0.11.6`) is never executed and falls back to npm
+  const nubRepo = canary(t, {
+    'package.json': JSON.stringify({
+      name: 'nub-demo',
+      type: 'module',
+      packageManager: 'nub@0.11.6',
+      scripts: {},
+    }),
+  });
+  nubRepo.commit({ 'status.js': prod(200) });
+  const nubRes = await replay({ cwd: nubRepo.cwd, base: nubRepo.base });
+  assert.equal(nubRes.verdict, 'INFRA_ERROR');
+  assert.deepEqual(nubRes.command, ['npm', 'test']);
+  assert.match(nubRes.reason, /Missing npm test script at merge base/);
+
+  // P1-1: Monorepo task-runner prefixed outputs (turbo & pnpm -r) parse PASS and CONTRACT_DRIFT cleanly
+  const monoRepo = canary(t);
+  monoRepo.commit({ 'status.js': prod(403) + '\n// touch\n' });
+  for (const out of [
+    '@ai-sdk/openai:test: Test Files  1 passed (1)\n@ai-sdk/openai:test: Tests  42 passed (42)',
+    'packages/core test: ℹ tests 5\npackages/core test: ℹ pass 5\npackages/core test: ℹ fail 0',
+  ]) {
+    const passRes = await replay({
+      ...monoRepo,
+      command: [process.execPath, '-e', `console.log(${JSON.stringify(out)});`],
+    });
+    assert.equal(passRes.verdict, 'PASS', out + ' -> ' + passRes.reason);
+  }
+  const turboFail = [
+    '@ai-sdk/openai:test: FAIL src/auth.test.ts > rejects guest',
+    '@ai-sdk/openai:test: AssertionError: expected 200 to be 403',
+    '@ai-sdk/openai:test: - Expected',
+    '@ai-sdk/openai:test: + Received',
+    '@ai-sdk/openai:test: - 403',
+    '@ai-sdk/openai:test: + 200',
+    '@ai-sdk/openai:test: Tests  1 failed (1)',
+  ].join('\n');
+  const turboDrift = await replay({
+    ...monoRepo,
+    command: [process.execPath, '-e', `console.log(${JSON.stringify(turboFail)}); process.exit(1);`],
+  });
+  assert.equal(turboDrift.verdict, 'CONTRACT_DRIFT', turboDrift.reason);
+  assert.equal(turboDrift.failure?.file, 'src/auth.test.ts');
+  assert.equal(turboDrift.failure?.expected, '403');
+  assert.equal(turboDrift.failure?.actual, '200');
+
+  // P1-2: npm warn spam does not crowd out the real failure line in INFRA_ERROR tail
+  const noisyErr = [
+    ...Array.from({ length: 15 }, (_, i) => `npm warn Unknown project config "hoist-pattern-${i}"`),
+    'FATAL_TOOL_MISSING: custom-runner not found',
+  ].join('\n');
+  const tailRes = await replay({
+    ...monoRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(noisyErr)}); process.exit(1);`],
+  });
+  assert.equal(tailRes.verdict, 'INFRA_ERROR');
+  assert.match(tailRes.reason, /FATAL_TOOL_MISSING: custom-runner not found/);
+  assert.equal(tailRes.reason.includes('npm warn Unknown project config'), false, tailRes.reason);
+});

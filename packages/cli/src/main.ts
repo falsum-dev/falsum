@@ -173,6 +173,7 @@ function describe(result: Receipt): string {
     }
   }
   for (const error of result.errors) lines.push('INFRA_ERROR ' + compactSingleLine(error));
+  if (result.replay?.hint) lines.push('hint: ' + compactSingleLine(result.replay.hint));
   return lines.join('\n');
 }
 
