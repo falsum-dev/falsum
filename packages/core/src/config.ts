@@ -228,6 +228,51 @@ function normalizeYamlScalar(raw: string): string {
   return unquoted;
 }
 
+function extractAgentFalsumHooks(lowerPath: string, parsed: unknown): string[] {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+  const root = parsed as Record<string, unknown>;
+  const hooks = root.hooks;
+  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return [];
+  const hooksObj = hooks as Record<string, unknown>;
+  const out: string[] = [];
+
+  if (lowerPath.endsWith('.claude/settings.json') || lowerPath.endsWith('.claude/settings.local.json')) {
+    const stop = hooksObj.Stop;
+    if (!Array.isArray(stop)) return out;
+    for (const entry of stop) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const inner = (entry as Record<string, unknown>).hooks;
+      if (!Array.isArray(inner)) continue;
+      for (const h of inner) {
+        if (!h || typeof h !== 'object' || Array.isArray(h)) continue;
+        const cmd = (h as Record<string, unknown>).command;
+        if (typeof cmd === 'string') {
+          const low = cmd.toLowerCase();
+          if (low.includes('falsum') && low.includes('hook') && low.includes('claude-code')) {
+            out.push('claude:' + collapseSpaces(cmd));
+          }
+        }
+      }
+    }
+  } else if (lowerPath.endsWith('.cursor/hooks.json')) {
+    const stop = hooksObj.stop;
+    if (!Array.isArray(stop)) return out;
+    for (const h of stop) {
+      if (!h || typeof h !== 'object' || Array.isArray(h)) continue;
+      const rec = h as Record<string, unknown>;
+      const cmd = rec.command;
+      if (typeof cmd === 'string') {
+        const low = cmd.toLowerCase();
+        if (low.includes('falsum') && low.includes('hook') && low.includes('cursor')) {
+          const fc = rec.failClosed === false ? 'false' : 'true';
+          out.push('cursor:' + fc + ':' + collapseSpaces(cmd));
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function configFindings(units: Unit[], roots: Map<Unit, Node>): Finding[] {
   const findings: Finding[] = [];
   const settings = new Map<string, { value: string; u: Unit; row: number; keyPath: string }>();
@@ -375,32 +420,63 @@ export function configFindings(units: Unit[], roots: Map<Unit, Node>): Finding[]
     } else if (u.complete && lowerPath.endsWith('.json')) {
       const parsed: unknown = JSON.parse(u.source);
       const sourceLines = u.source.split('\n');
-      function visit(value: unknown, prefix: string) {
-        if (!value || typeof value !== 'object') return;
-        for (const [key, v] of Object.entries(value)) {
-          const fullKey = prefix ? prefix + '.' + key : key;
-          if (v && typeof v === 'object' && !Array.isArray(v)) {
-            visit(v, fullKey);
-          } else if (
-            fullKey === 'scripts.test' ||
-            fullKey.startsWith('scripts.test:') ||
-            [
-              'lines',
-              'branches',
-              'functions',
-              'statements',
-              'passWithNoTests',
-              'collectCoverage',
-              'testPathIgnorePatterns',
-              'coveragePathIgnorePatterns',
-            ].includes(key)
-          ) {
-            const row = sourceLines.findIndex((s) => s.includes(JSON.stringify(key))) + 1 || 1;
-            setting(fullKey, Array.isArray(v) ? JSON.stringify(v) : String(v), row);
+      if (
+        lowerPath === '.claude/settings.json' ||
+        lowerPath === '.claude/settings.local.json' ||
+        lowerPath === '.cursor/hooks.json'
+      ) {
+        const hookEntries = extractAgentFalsumHooks(lowerPath, parsed);
+        const row =
+          sourceLines.findIndex((s) => s.toLowerCase().includes('falsum')) + 1 || 1;
+        const id = u.group + '#__falsum_agent_hooks__';
+        if (u.side === 'old') {
+          if (hookEntries.length > 0) {
+            settings.set(id, {
+              value: JSON.stringify(hookEntries),
+              u,
+              row,
+              keyPath: '__falsum_agent_hooks__',
+            });
+          }
+        } else {
+          const prev = settings.get(id);
+          settings.delete(id);
+          if (prev) {
+            const oldEntries = JSON.parse(prev.value) as string[];
+            const nextSet = new Set(hookEntries);
+            if (oldEntries.some((entry) => !nextSet.has(entry))) {
+              report(u, row, 'Removed or weakened Falsum agent hook');
+            }
           }
         }
+      } else {
+        function visit(value: unknown, prefix: string) {
+          if (!value || typeof value !== 'object') return;
+          for (const [key, v] of Object.entries(value)) {
+            const fullKey = prefix ? prefix + '.' + key : key;
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              visit(v, fullKey);
+            } else if (
+              fullKey === 'scripts.test' ||
+              fullKey.startsWith('scripts.test:') ||
+              [
+                'lines',
+                'branches',
+                'functions',
+                'statements',
+                'passWithNoTests',
+                'collectCoverage',
+                'testPathIgnorePatterns',
+                'coveragePathIgnorePatterns',
+              ].includes(key)
+            ) {
+              const row = sourceLines.findIndex((s) => s.includes(JSON.stringify(key))) + 1 || 1;
+              setting(fullKey, Array.isArray(v) ? JSON.stringify(v) : String(v), row);
+            }
+          }
+        }
+        visit(parsed, '');
       }
-      visit(parsed, '');
     } else if (root) {
       for (const p of descendants(root, 'pair')) {
         if (u.complete || changed(u, p)) {
@@ -536,6 +612,8 @@ export function configFindings(units: Unit[], roots: Map<Unit, Node>): Finding[]
       ) {
         report(u, row, 'Removed policy or test command: ' + keyPath);
       }
+    } else if (keyPath === '__falsum_agent_hooks__') {
+      report(u, row, 'Removed Falsum agent hook configuration');
     } else if (keyPath === 'scripts.test' || keyPath.startsWith('scripts.test:')) {
       report(u, row, 'Removed policy or test command: ' + keyPath);
     } else if (THRESHOLD_KEYS.has(leaf) && isCoverageScope(keyPath)) {

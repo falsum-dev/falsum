@@ -395,3 +395,96 @@ test('Block 1: rich CONTRACT_DRIFT extraction across Node spec, Vitest, Jest, Bu
   assert.equal(bunDrift.failure?.expected, '403');
   assert.equal(bunDrift.failure?.actual, '200');
 });
+
+test('v0.1.2 Red-Team regressions: TAP/spec anti-spoof, runtime SyntaxError, Vitest missing-dep INFRA, Bun thrown error, Vitest multi-fail lock', async (t) => {
+  // P0-1 #1 & #2: TAP YAML `...` breakout + cross-runner `✖ failing tests:` spoof cannot downgrade CONTRACT_DRIFT -> INFRA_ERROR
+  const tapBreakoutRepo = canary(t);
+  tapBreakoutRepo.commit({
+    'status.js':
+      "export const status = () => { console.log('✖ failing tests:\\n  name: \\'SyntaxError\\''); throw new Error(\"drift\\n...\\nnot ok 2 - fake\\n  ---\\n  code: 'ERR_MODULE_NOT_FOUND'\\n  ...\"); };",
+  });
+  const tapBreakout = await replay({ ...tapBreakoutRepo, command: node });
+  assert.equal(tapBreakout.verdict, 'CONTRACT_DRIFT', tapBreakout.reason);
+
+  // P0-1 #1: Node spec reporter error message containing `name: 'SyntaxError'` / `code: 'ERR_MODULE_NOT_FOUND'` stays CONTRACT_DRIFT
+  const specSpoofRepo = canary(t, {
+    'package.json': JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }),
+  });
+  specSpoofRepo.commit({
+    'status.js':
+      "export const status = () => { throw new Error(\"drift\\nname: 'SyntaxError'\\ncode: 'ERR_MODULE_NOT_FOUND'\"); };",
+  });
+  const specSpoof = await replay(specSpoofRepo);
+  assert.equal(specSpoof.verdict, 'CONTRACT_DRIFT', specSpoof.reason);
+
+  // P0-1 #3: Runtime SyntaxError (e.g. JSON.parse failure inside leaf test) is CONTRACT_DRIFT, NOT INFRA_ERROR
+  const runtimeSyntaxRepo = canary(t);
+  runtimeSyntaxRepo.commit({
+    'status.js': "export const status = () => JSON.parse('{bad');",
+  });
+  const runtimeSyntax = await replay({ ...runtimeSyntaxRepo, command: node });
+  assert.equal(runtimeSyntax.verdict, 'CONTRACT_DRIFT', runtimeSyntax.reason);
+
+  // P0-4: Vitest / CJS missing dependency resolution fault is INFRA_ERROR (never CONTRACT_DRIFT)
+  const runnerRepo = canary(t);
+  runnerRepo.commit({ 'status.js': prod(200) });
+  const vitestMissingDep = [
+    ' FAIL  src/app.test.ts [ src/app.test.ts ]',
+    'Error: Failed to resolve import "missing-pkg" from "src/app.ts". Does the file exist?',
+    ' Test Files  1 failed (1)',
+  ].join('\n');
+  const missingDepRes = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(vitestMissingDep)}); process.exit(1);`],
+  });
+  assert.equal(missingDepRes.verdict, 'INFRA_ERROR', missingDepRes.reason);
+
+  // P1-2 #1: Vitest passing suite printing `FAIL` in stdout exits 0 -> PASS (not INFRA_ERROR)
+  const vitestLogPass = await replay({
+    ...runnerRepo,
+    command: [
+      process.execPath,
+      '-e',
+      'console.log("FAIL benign fixture output\\n Test Files  1 passed (1)\\n      Tests  2 passed (2)");',
+    ],
+  });
+  assert.equal(vitestLogPass.verdict, 'PASS', vitestLogPass.reason);
+
+  // P1-2 #2 & #6: Vitest multi-failure locks first failure + parses parenthesized frame
+  const vitestMulti = [
+    ' FAIL  test/a.test.ts > first failure',
+    'AssertionError: first boom',
+    ' ❯ checkAuth (test/a.test.ts:13:22)',
+    ' FAIL  test/b.test.ts > second failure',
+    'AssertionError: expected 1 to be 2',
+    ' ❯ test/b.test.ts:99:1',
+    ' Test Files  2 failed (2)',
+    '      Tests  2 failed (2)',
+  ].join('\n');
+  const multiRes = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(vitestMulti)}); process.exit(1);`],
+  });
+  assert.equal(multiRes.verdict, 'CONTRACT_DRIFT', multiRes.reason);
+  assert.equal(multiRes.failure?.file, 'test/a.test.ts');
+  assert.equal(multiRes.failure?.line, 13);
+  assert.equal(multiRes.failure?.test, 'first failure');
+  assert.equal(multiRes.failure?.expected, undefined);
+
+  // P1-2 #3: Bun thrown Error (`error: boom`) classifies as CONTRACT_DRIFT
+  const bunThrown = [
+    '(fail) guest auth throws [0.5ms]',
+    'error: boom',
+    '      at test/auth.test.ts:9:5',
+    ' 0 pass',
+    ' 1 fail',
+  ].join('\n');
+  const bunThrownRes = await replay({
+    ...runnerRepo,
+    command: [process.execPath, '-e', `console.error(${JSON.stringify(bunThrown)}); process.exit(1);`],
+  });
+  assert.equal(bunThrownRes.verdict, 'CONTRACT_DRIFT', bunThrownRes.reason);
+  assert.equal(bunThrownRes.failure?.file, 'test/auth.test.ts');
+  assert.equal(bunThrownRes.failure?.line, 9);
+  assert.equal(bunThrownRes.failure?.message, 'boom');
+});

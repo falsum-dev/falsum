@@ -32,17 +32,45 @@ function resolveRepoRoot(startCwd: string): string {
   }
 }
 
+const SAFE_GIT_REF = /^[A-Za-z0-9._/@^~-]+$/;
+
+export function validateInitBaseRef(ref: string): string {
+  if (
+    !ref ||
+    ref.startsWith('-') ||
+    ref.endsWith('.') ||
+    ref.endsWith('.lock') ||
+    ref.includes('..') ||
+    ref.includes('@{') ||
+    ref.includes('//') ||
+    !SAFE_GIT_REF.test(ref)
+  ) {
+    throw new Error(
+      `Invalid --base ref "${ref}" for falsum init (allowed characters: A-Za-z0-9._/@^~-, no shell metacharacters)`,
+    );
+  }
+  return ref;
+}
+
 function buildHookCommand(target: 'claude-code' | 'cursor', base?: string): string {
   const parts = ['npx', '-y', 'falsum', 'hook', target];
-  if (base) parts.push('--base', base);
+  if (base) parts.push('--base', validateInitBaseRef(base));
   return parts.join(' ');
+}
+
+function isFalsumHookCommand(cmd: string, target: 'claude-code' | 'cursor'): boolean {
+  const trimmed = cmd.trim();
+  const pattern = new RegExp(
+    `^(?:npx\\s+(?:-y\\s+)?(?:@falsum/cli|falsum)|falsum(?:-cli)?(?:\\.cmd)?|node\\s+\\S+)\\s+hook\\s+${target}(?:\\s|$)`,
+  );
+  return pattern.test(trimmed);
 }
 
 function mergeClaudeSettings(
   existingRaw: string | undefined,
   command: string,
   force: boolean,
-): { status: 'created' | 'updated' | 'unchanged'; content: string } {
+): { status: 'created' | 'updated' | 'unchanged'; content: string; existingCommand?: string } {
   let root: Record<string, unknown> = {};
   if (existingRaw !== undefined) {
     let parsed: unknown;
@@ -75,14 +103,16 @@ function mergeClaudeSettings(
 
   let existingUpdated = false;
   let alreadyPresent = false;
+  let existingCommand: string | undefined;
   for (let i = 0; i < stopList.length; i += 1) {
     const entry = stopList[i];
     if (!isPlainObject(entry) || !Array.isArray(entry.hooks)) continue;
     const inner = [...entry.hooks];
     for (let j = 0; j < inner.length; j += 1) {
       const h = inner[j];
-      if (isPlainObject(h) && typeof h.command === 'string' && h.command.includes('falsum hook claude-code')) {
+      if (isPlainObject(h) && typeof h.command === 'string' && isFalsumHookCommand(h.command, 'claude-code')) {
         alreadyPresent = true;
+        existingCommand ??= h.command;
         if (force && (h.command !== command || h.timeout !== 120 || h.type !== 'command')) {
           inner[j] = { ...h, ...desiredHook };
           stopList[i] = { ...entry, hooks: inner };
@@ -93,7 +123,11 @@ function mergeClaudeSettings(
   }
 
   if (alreadyPresent && !existingUpdated) {
-    return { status: 'unchanged', content: existingRaw ?? '' };
+    return {
+      status: 'unchanged',
+      content: existingRaw ?? '',
+      ...(existingCommand ? { existingCommand } : {}),
+    };
   }
 
   if (!alreadyPresent) {
@@ -117,7 +151,7 @@ function mergeCursorHooks(
   existingRaw: string | undefined,
   command: string,
   force: boolean,
-): { status: 'created' | 'updated' | 'unchanged'; content: string } {
+): { status: 'created' | 'updated' | 'unchanged'; content: string; existingCommand?: string } {
   let root: Record<string, unknown> = { version: 1 };
   if (existingRaw !== undefined) {
     let parsed: unknown;
@@ -150,10 +184,12 @@ function mergeCursorHooks(
 
   let existingUpdated = false;
   let alreadyPresent = false;
+  let existingCommand: string | undefined;
   for (let i = 0; i < stopList.length; i += 1) {
     const h = stopList[i];
-    if (isPlainObject(h) && typeof h.command === 'string' && h.command.includes('falsum hook cursor')) {
+    if (isPlainObject(h) && typeof h.command === 'string' && isFalsumHookCommand(h.command, 'cursor')) {
       alreadyPresent = true;
+      existingCommand ??= h.command;
       if (force && (h.command !== command || h.timeout !== 120 || h.failClosed !== true)) {
         stopList[i] = { ...h, ...desiredHook };
         existingUpdated = true;
@@ -162,7 +198,11 @@ function mergeCursorHooks(
   }
 
   if (alreadyPresent && !existingUpdated) {
-    return { status: 'unchanged', content: existingRaw ?? '' };
+    return {
+      status: 'unchanged',
+      content: existingRaw ?? '',
+      ...(existingCommand ? { existingCommand } : {}),
+    };
   }
 
   if (!alreadyPresent) {
@@ -170,8 +210,8 @@ function mergeCursorHooks(
   }
 
   const next = {
-    version: typeof root.version === 'number' ? root.version : 1,
     ...root,
+    version: typeof root.version === 'number' ? root.version : 1,
     hooks: {
       ...hooks,
       stop: stopList,
@@ -183,10 +223,25 @@ function mergeCursorHooks(
   };
 }
 
+function hasPackageManagerField(rootDir: string): boolean {
+  const pkgPath = join(rootDir, 'package.json');
+  if (!existsSync(pkgPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>;
+    return typeof parsed.packageManager === 'string' && parsed.packageManager.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function buildGithubWorkflow(rootDir: string, version: string, base?: string): string {
+  const safeBase = base ? validateInitBaseRef(base) : undefined;
   const hasPnpm = existsSync(join(rootDir, 'pnpm-lock.yaml'));
   const hasYarn = existsSync(join(rootDir, 'yarn.lock'));
+  const hasYarnBerry = existsSync(join(rootDir, '.yarnrc.yml'));
   const hasBun = existsSync(join(rootDir, 'bun.lock')) || existsSync(join(rootDir, 'bun.lockb'));
+  const hasNpmLock =
+    existsSync(join(rootDir, 'package-lock.json')) || existsSync(join(rootDir, 'npm-shrinkwrap.json'));
 
   const setupSteps: string[] = [];
   if (hasBun) {
@@ -195,8 +250,11 @@ function buildGithubWorkflow(rootDir: string, version: string, base?: string): s
       '      - run: bun install --frozen-lockfile',
     );
   } else if (hasPnpm) {
+    setupSteps.push('      - uses: pnpm/action-setup@v4');
+    if (!hasPackageManagerField(rootDir)) {
+      setupSteps.push('        with:', '          version: 9');
+    }
     setupSteps.push(
-      '      - uses: pnpm/action-setup@v4',
       '      - uses: actions/setup-node@v7',
       '        with:',
       "          node-version: '24'",
@@ -208,11 +266,14 @@ function buildGithubWorkflow(rootDir: string, version: string, base?: string): s
       '      - uses: actions/setup-node@v7',
       '        with:',
       "          node-version: '24'",
-      "          cache: 'yarn'",
-      '      - run: corepack enable',
-      '      - run: yarn install --immutable',
+      '          package-manager-cache: false',
     );
-  } else {
+    if (hasYarnBerry) {
+      setupSteps.push('      - run: corepack enable', '      - run: yarn install --immutable');
+    } else {
+      setupSteps.push('      - run: yarn install --frozen-lockfile');
+    }
+  } else if (hasNpmLock) {
     setupSteps.push(
       '      - uses: actions/setup-node@v7',
       '        with:',
@@ -220,10 +281,18 @@ function buildGithubWorkflow(rootDir: string, version: string, base?: string): s
       "          cache: 'npm'",
       '      - run: npm ci',
     );
+  } else {
+    setupSteps.push(
+      '      - uses: actions/setup-node@v7',
+      '        with:',
+      "          node-version: '24'",
+      '          package-manager-cache: false',
+      '      - run: npm install',
+    );
   }
 
-  const actionStep = base
-    ? [`      - uses: falsum-dev/falsum@v${version}`, '        with:', `          base: ${JSON.stringify(base)}`]
+  const actionStep = safeBase
+    ? [`      - uses: falsum-dev/falsum@v${version}`, '        with:', `          base: ${JSON.stringify(safeBase)}`]
     : [`      - uses: falsum-dev/falsum@v${version}`];
 
   return [
@@ -258,21 +327,22 @@ export function runInit(options: InitOptions): InitChange[] {
     const rel = '.claude/settings.json';
     const full = join(rootDir, rel);
     const existing = existsSync(full) ? readFileSync(full, 'utf8') : undefined;
-    const merged = mergeClaudeSettings(
-      existing,
-      buildHookCommand('claude-code', options.base),
-      options.force,
-    );
+    const command = buildHookCommand('claude-code', options.base);
+    const merged = mergeClaudeSettings(existing, command, options.force);
     if (merged.status !== 'unchanged' && !options.dryRun) {
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, merged.content, 'utf8');
     }
+    const unchangedDetail =
+      merged.existingCommand && merged.existingCommand !== command
+        ? `already configured with "${merged.existingCommand}" (pass --force to update)`
+        : 'Claude Code Stop hook already configured';
     changes.push({
       file: rel,
       status: merged.status,
       detail:
         merged.status === 'unchanged'
-          ? 'Claude Code Stop hook already configured'
+          ? unchangedDetail
           : `${options.dryRun ? 'would ' : ''}${merged.status === 'created' ? 'create' : 'merge'} Claude Code Stop hook`,
       ...(options.dryRun && merged.status !== 'unchanged' ? { preview: merged.content } : {}),
     });
@@ -282,21 +352,22 @@ export function runInit(options: InitOptions): InitChange[] {
     const rel = '.cursor/hooks.json';
     const full = join(rootDir, rel);
     const existing = existsSync(full) ? readFileSync(full, 'utf8') : undefined;
-    const merged = mergeCursorHooks(
-      existing,
-      buildHookCommand('cursor', options.base),
-      options.force,
-    );
+    const command = buildHookCommand('cursor', options.base);
+    const merged = mergeCursorHooks(existing, command, options.force);
     if (merged.status !== 'unchanged' && !options.dryRun) {
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, merged.content, 'utf8');
     }
+    const unchangedDetail =
+      merged.existingCommand && merged.existingCommand !== command
+        ? `already configured with "${merged.existingCommand}" (pass --force to update)`
+        : 'Cursor stop hook already configured';
     changes.push({
       file: rel,
       status: merged.status,
       detail:
         merged.status === 'unchanged'
-          ? 'Cursor stop hook already configured'
+          ? unchangedDetail
           : `${options.dryRun ? 'would ' : ''}${merged.status === 'created' ? 'create' : 'merge'} Cursor stop hook`,
       ...(options.dryRun && merged.status !== 'unchanged' ? { preview: merged.content } : {}),
     });

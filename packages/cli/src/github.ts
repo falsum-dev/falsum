@@ -12,7 +12,7 @@ function stripControlChars(raw: string): string {
 
 export function compactSingleLine(raw: string): string {
   return stripControlChars(raw)
-    .split(/\r?\n/)
+    .split(/\r\n|\r|\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .join(' | ');
@@ -41,7 +41,7 @@ function safeAnnotationFile(raw: string | undefined): string | undefined {
 
 export function escapeHtmlCode(raw: string): string {
   return stripControlChars(raw)
-    .replaceAll(/\r?\n/g, ' ')
+    .replaceAll(/\r\n|\r|\n/g, ' ')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -56,7 +56,10 @@ export function escapeMdCell(raw: string): string {
     .replaceAll(']', '&#93;')
     .replaceAll('*', '&#42;')
     .replaceAll('_', '&#95;')
-    .replaceAll('~', '&#126;');
+    .replaceAll('~', '&#126;')
+    .replaceAll('://', '&#58;//')
+    .replaceAll(/\bwww\./gi, 'www&#46;')
+    .replaceAll('@', '&#64;');
 }
 
 interface AnnotationItem {

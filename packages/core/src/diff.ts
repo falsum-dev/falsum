@@ -42,8 +42,14 @@ export function classify(path: string): Kind {
     parts[0] === '.github' &&
     parts[1] === 'workflows' &&
     (lower.endsWith('.yml') || lower.endsWith('.yaml'));
+  const isAgentHookConfig =
+    (parts.length === 1 &&
+      parts[0] === '.claude' &&
+      (lower === 'settings.json' || lower === 'settings.local.json')) ||
+    (parts.length === 1 && parts[0] === '.cursor' && lower === 'hooks.json');
   if (
     isGithubWorkflow ||
+    isAgentHookConfig ||
     [
       '.gitlab-ci.yml',
       '.falsum.toml',

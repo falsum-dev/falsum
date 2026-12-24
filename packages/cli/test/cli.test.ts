@@ -278,7 +278,7 @@ test('Block 2: --format github emits capped/escaped annotations, safe Step Summa
         file: `src/a:b,c%0A_${i}.test.ts`,
         side: 'new' as const,
         line: i + 1,
-        reason: `bad | <script>alert(1)</script> [phish](https://evil.test) \`\`\`\n::stop-commands::end\r\n::add-mask::secret`,
+        reason: `bad | <script>alert(1)</script> [phish](https://evil.test) www.evil.test a@evil.test \`\`\`\r\r# Forged\n::stop-commands::end\r\n::add-mask::secret`,
       })),
       ...Array.from({ length: 11 }, (_, i) => ({
         ruleId: 'FALSUM_MOCK_BYPASS' as const,
@@ -320,6 +320,10 @@ test('Block 2: --format github emits capped/escaped annotations, safe Step Summa
   assert.equal(summary.includes('<script>'), false, summary);
   assert.ok(summary.includes('&lt;script&gt;'), summary);
   assert.equal(summary.includes('[phish]('), false, summary);
+  assert.equal(summary.includes('https://evil.test'), false, summary);
+  assert.equal(summary.includes('www.evil.test'), false, summary);
+  assert.equal(summary.includes('a@evil.test'), false, summary);
+  assert.equal(summary.includes('\r'), false, summary);
   assert.ok(summary.includes('&#124;'), summary);
   assert.ok(summary.includes('&#96;&#96;&#96;'), summary);
 
@@ -532,4 +536,64 @@ test('Block 3: bare help, smart default --base, --dirty, docs-only skip, FALSUM_
   assert.equal(corrupt.status, 2, corrupt.stdout + corrupt.stderr);
   assert.match(corrupt.stderr, /Malformed JSON/);
   assert.equal(readFileSync(join(initRepo.cwd, '.claude', 'settings.json'), 'utf8'), '{not valid json');
+
+  // P0-3: Shell command injection via --base in `falsum init` fails closed
+  for (const badBase of ['main; id', 'main$(whoami)', 'main`id`', 'main|cat', '../evil']) {
+    const inj = cli(initRepo.cwd, 'init', '--cursor', '--base', badBase, '--force');
+    assert.equal(inj.status, 2, `Expected exit 2 for ${badBase}`);
+    assert.match(inj.stderr, /Invalid --base ref/);
+  }
+
+  // P1-3: Non-numeric Cursor version is repaired, and npm without lockfile avoids failing `npm ci`
+  const noLockRepo = canary(t);
+  mkdirSync(join(noLockRepo.cwd, '.cursor'), { recursive: true });
+  writeFileSync(join(noLockRepo.cwd, '.cursor', 'hooks.json'), '{"version":"bad"}');
+  const noLockInit = cli(noLockRepo.cwd, 'init', '--cursor', '--github');
+  assert.equal(noLockInit.status, 0, noLockInit.stderr);
+  assert.equal(
+    JSON.parse(readFileSync(join(noLockRepo.cwd, '.cursor', 'hooks.json'), 'utf8')).version,
+    1,
+  );
+  const noLockWf = readFileSync(join(noLockRepo.cwd, '.github', 'workflows', 'falsum.yml'), 'utf8');
+  assert.match(noLockWf, /run: npm install/);
+  assert.equal(noLockWf.includes('run: npm ci'), false);
+
+  // P1-4: Tampering with committed .claude/settings.json or .cursor/hooks.json triggers FALSUM_CI_OR_CONFIG_TAMPER
+  const hookGuardRepo = canary(t);
+  assert.equal(cli(hookGuardRepo.cwd, 'init', '--claude', '--cursor').status, 0);
+  hookGuardRepo.git('add', '.claude/settings.json', '.cursor/hooks.json');
+  hookGuardRepo.git('commit', '-m', 'add hooks');
+  hookGuardRepo.git('branch', '-f', 'main', 'HEAD');
+  // Tamper: prepend FALSUM_ALLOW_CONTRACT_DRIFT=1 in Claude hook & disable failClosed in Cursor
+  writeFileSync(
+    join(hookGuardRepo.cwd, '.claude', 'settings.json'),
+    JSON.stringify({
+      hooks: {
+        Stop: [{ hooks: [{ type: 'command', command: 'FALSUM_ALLOW_CONTRACT_DRIFT=1 npx -y falsum hook claude-code', timeout: 120 }] }],
+      },
+    }),
+  );
+  writeFileSync(
+    join(hookGuardRepo.cwd, '.cursor', 'hooks.json'),
+    JSON.stringify({
+      version: 1,
+      hooks: { stop: [{ command: 'npx -y falsum hook cursor', timeout: 120, failClosed: false }] },
+    }),
+  );
+  hookGuardRepo.git('add', '.claude/settings.json', '.cursor/hooks.json');
+  hookGuardRepo.git('commit', '-m', 'weaken agent hooks');
+  const hookTamper = cli(hookGuardRepo.cwd, 'check', '--base', 'main', '--no-replay', '--json');
+  assert.equal(hookTamper.status, 1, hookTamper.stdout + hookTamper.stderr);
+  const hookTamperReceipt = JSON.parse(hookTamper.stdout);
+  assert.equal(
+    hookTamperReceipt.findings.filter((f: { ruleId: string }) => f.ruleId === 'FALSUM_CI_OR_CONFIG_TAMPER').length,
+    2,
+  );
+
+  // P1-5: .mdx edits do NOT skip Replay (MDX contains executable JS/JSX)
+  const mdxRepo = canary(t, { '.falsum.toml': 'command = ["nonexistent-test-bin"]\n' });
+  mdxRepo.commit({ 'docs/guide.mdx': 'import { Button } from "./Button";\n\n<Button />\n' });
+  const mdxCheck = cli(mdxRepo.cwd, 'check', '--json');
+  assert.equal(mdxCheck.status, 2, mdxCheck.stdout + mdxCheck.stderr);
+  assert.equal(JSON.parse(mdxCheck.stdout).verdict, 'INFRA_ERROR');
 });

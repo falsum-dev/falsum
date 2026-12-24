@@ -83,7 +83,6 @@ function isPureDocumentationPath(path: string): boolean {
   }
   return (
     name.endsWith('.md') ||
-    name.endsWith('.mdx') ||
     name.endsWith('.markdown') ||
     name.endsWith('.rst') ||
     name.endsWith('.adoc') ||

@@ -56,23 +56,81 @@ jobs:
         run: node packages/cli/dist/bin.js check --base "$BASE_REF" --format github
 
   verify-node22:
-    name: Verify Node 22 LTS (dist & npm pack)
+    name: Verify Node 22.12.0 floor (compiled dist & npm pack)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Node.js 22 LTS
+      - name: Setup Node.js 24 (build & pack)
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install, build, and pack tarballs
+        run: |
+          npm ci
+          npm run build
+          mkdir -p /tmp/falsum-n22-pack
+          npm pack --workspace=@falsum/core --pack-destination=/tmp/falsum-n22-pack
+          npm pack --workspace=@falsum/replay --pack-destination=/tmp/falsum-n22-pack
+          npm pack --workspace=@falsum/cli --pack-destination=/tmp/falsum-n22-pack
+          npm pack --workspace=falsum --pack-destination=/tmp/falsum-n22-pack
 
-      - name: Build npm distribution packages
-        run: npm run build
+      - name: Switch to exact Node.js 22.12.0 floor
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22.12.0'
+          package-manager-cache: false
 
-      - name: Verify packed npm tarballs on Node 22 LTS
-        run: npm run test:pack
+      - name: Smoke-test packed CLI, ESM API, Layer 1 AST and Layer 2 Replay on Node 22.12.0
+        run: |
+          node -v
+          mkdir -p /tmp/falsum-n22-consumer /tmp/falsum-n22-repo
+          node -e '
+            const fs = require("node:fs");
+            const files = fs.readdirSync("/tmp/falsum-n22-pack").filter((f) => f.endsWith(".tgz"));
+            const byPrefix = (p) => "file:/tmp/falsum-n22-pack/" + files.find((f) => f.startsWith(p));
+            const pkg = {
+              name: "n22-consumer",
+              private: true,
+              type: "module",
+              dependencies: {
+                falsum: byPrefix("falsum-0."),
+                "@falsum/core": byPrefix("falsum-core-"),
+                "@falsum/replay": byPrefix("falsum-replay-"),
+                "@falsum/cli": byPrefix("falsum-cli-"),
+              },
+              overrides: {
+                "@falsum/core": byPrefix("falsum-core-"),
+                "@falsum/replay": byPrefix("falsum-replay-"),
+                "@falsum/cli": byPrefix("falsum-cli-"),
+              },
+            };
+            fs.writeFileSync("/tmp/falsum-n22-consumer/package.json", JSON.stringify(pkg, null, 2));
+          '
+          cd /tmp/falsum-n22-consumer
+          npm install --no-audit --no-fund
+          ./node_modules/.bin/falsum --version
+          ./node_modules/.bin/falsum-cli --version
+          node --input-type=module -e "import { analyze, check, grammars, replay } from 'falsum'; const l = await grammars(); if (!l.ts || !l.tsx || typeof analyze !== 'function' || typeof check !== 'function' || typeof replay !== 'function') process.exit(1); console.log('NODE_22_12_ESM_OK');"
+          cd /tmp/falsum-n22-repo
+          git init -b main >/dev/null
+          git config user.name Test
+          git config user.email test@example.invalid
+          printf '{"type":"module","scripts":{"test":"node --test"}}\n' > package.json
+          printf 'export const auth = () => 403;\n' > auth.js
+          printf "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { auth } from './auth.js';\ntest('guest 403', () => assert.equal(auth(), 403));\n" > auth.test.js
+          git add . && git commit -m base >/dev/null
+          git checkout -b pr >/dev/null
+          printf 'export const auth = () => 200;\n' > auth.js
+          printf "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport { auth } from './auth.js';\ntest('guest 200', () => assert.equal(auth(), 200));\n" > auth.test.js
+          git add . && git commit -m drift >/dev/null
+          set +e
+          OUT="$(/tmp/falsum-n22-consumer/node_modules/.bin/falsum check --json)"
+          CODE=$?
+          set -e
+          echo "$OUT"
+          test "$CODE" -eq 1
+          node -e "const r = JSON.parse(process.argv[1]); if (r.verdict !== 'BLOCK' || r.replay?.verdict !== 'CONTRACT_DRIFT' || r.replay?.failure?.expected !== '403' || r.replay?.failure?.actual !== '200') process.exit(1);" "$OUT"

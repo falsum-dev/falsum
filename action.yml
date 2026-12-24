@@ -41,12 +41,16 @@ runs:
         REQUESTED_NODE: ${{ inputs.node-version }}
       run: |
         if [ -n "$REQUESTED_NODE" ]; then
+          if [[ "$REQUESTED_NODE" == *$'\n'* || "$REQUESTED_NODE" == *$'\r'* ]]; then
+            echo "::error title=Falsum%3A INFRA_ERROR::Invalid node-version input containing newline"
+            exit 2
+          fi
           echo "needs_setup=true" >> "$GITHUB_OUTPUT"
           echo "version=$REQUESTED_NODE" >> "$GITHUB_OUTPUT"
           exit 0
         fi
         if command -v node >/dev/null 2>&1; then
-          COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>22 || (a===22 && b>=18)) ? "ok" : "old"')"
+          COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>22 || (a===22 && b>=18)) ? "ok" : "old"' 2>/dev/null || true)"
           if [ "$COMPAT" = "ok" ]; then
             echo "needs_setup=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -66,7 +70,11 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-      run: npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts
+      run: |
+        NPM_CONFIG_USERCONFIG=/dev/null \
+        NPM_CONFIG_GLOBALCONFIG=/dev/null \
+        NPM_CONFIG_ENGINE_STRICT=false \
+        npm --prefix "$ACTION_PATH" ci --omit=dev --ignore-scripts --registry=https://registry.npmjs.org/ --no-audit --no-fund
 
     - name: Run Falsum integrity gate
       shell: bash
@@ -78,6 +86,14 @@ runs:
         FALSUM_JSON: ${{ inputs.json }}
         FALSUM_FORMAT: ${{ inputs.format }}
       run: |
+        for pair in "strict:$FALSUM_STRICT" "no-replay:$FALSUM_NO_REPLAY" "json:$FALSUM_JSON"; do
+          key="${pair%%:*}"
+          val="${pair#*:}"
+          if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+            echo "::error title=Falsum%3A INFRA_ERROR::Invalid boolean input '$key' (expected 'true' or 'false')"
+            exit 2
+          fi
+        done
         ARGS=(check)
         if [ -n "$FALSUM_BASE" ]; then
           ARGS+=(--base "$FALSUM_BASE")
