@@ -9,7 +9,13 @@ if (major < 22 || (major === 22 && minor < 12)) {
   const argv = process.argv.slice(2);
   const isHook = argv[0] === 'hook';
   const isCursor = isHook && argv[1] === 'cursor';
-  const isJson = !isHook && argv.includes('--json');
+  const fmtIdx = argv.indexOf('--format');
+  const fmtVal =
+    fmtIdx >= 0
+      ? argv[fmtIdx + 1]
+      : argv.find((a) => a.startsWith('--format='))?.slice('--format='.length);
+  const isJson = !isHook && (argv.includes('--json') || fmtVal === 'json');
+  const isGitHub = !isHook && !isJson && fmtVal === 'github';
 
   if (isCursor) {
     console.log(JSON.stringify({ followup_message: 'INFRA_ERROR ' + message }));
@@ -24,6 +30,8 @@ if (major < 22 || (major === 22 && minor < 12)) {
         errors: [message],
       }),
     );
+  } else if (isGitHub) {
+    console.log(`::error title=Falsum%3A INFRA_ERROR::${message}`);
   } else {
     console.error('INFRA_ERROR ' + message);
   }

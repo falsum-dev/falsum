@@ -18,12 +18,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: 'npm'
@@ -49,8 +49,30 @@ jobs:
       - name: Verify packed npm tarballs in clean node_modules
         run: npm run test:pack
 
-      - name: Dogfood Falsum on pull request
+      - name: Dogfood Falsum on pull request (Layer 1 AST + Layer 2 Replay)
         if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-latest'
         env:
           BASE_REF: origin/${{ github.base_ref }}
-        run: node packages/cli/dist/bin.js check --base "$BASE_REF" --no-replay
+        run: node packages/cli/dist/bin.js check --base "$BASE_REF" --format github
+
+  verify-node22:
+    name: Verify Node 22 LTS (dist & npm pack)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build npm distribution packages
+        run: npm run build
+
+      - name: Verify packed npm tarballs on Node 22 LTS
+        run: npm run test:pack

@@ -132,7 +132,7 @@ function validateFalsumToml(data: Record<string, unknown>) {
     ignore = [],
     replay = true,
     command = ['npm', 'test'],
-    timeoutMs = 30000,
+    timeoutMs = 120000,
     profile = 'default',
     block = [],
   } = data;

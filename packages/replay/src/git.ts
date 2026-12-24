@@ -32,13 +32,54 @@ export function git(cwd: string, args: string[], input?: string): string {
   });
 }
 
+function isShallowRepository(cwd: string): boolean {
+  try {
+    return git(cwd, ['rev-parse', '--is-shallow-repository']).trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function errorText(err: unknown): string {
+  if (err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string' && err.stderr.trim()) {
+    return err.stderr.trim();
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function revisions(cwd: string, base: string, head = 'HEAD') {
   function commit(ref: string) {
     return git(cwd, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}']).trim();
   }
   const tip = commit(head);
-  const ancestor = git(cwd, ['merge-base', commit(base), tip]).trim();
-  if (!ancestor) throw new Error('No merge base');
+  let baseCommit: string;
+  try {
+    baseCommit = commit(base);
+  } catch (err) {
+    if (isShallowRepository(cwd)) {
+      throw new Error(
+        `${errorText(err)} (shallow clone detected — in GitHub Actions, set "fetch-depth: 0" on actions/checkout so base ref "${base}" and merge-base history are available)`,
+      );
+    }
+    throw err;
+  }
+  let ancestor: string;
+  try {
+    ancestor = git(cwd, ['merge-base', baseCommit, tip]).trim();
+  } catch (err) {
+    if (isShallowRepository(cwd)) {
+      throw new Error(
+        `${errorText(err)} (shallow clone detected — set "fetch-depth: 0" on actions/checkout so merge-base history between "${base}" and "${head}" is available)`,
+      );
+    }
+    throw err;
+  }
+  if (!ancestor) {
+    const hint = isShallowRepository(cwd)
+      ? ` (shallow clone detected — set "fetch-depth: 0" on actions/checkout)`
+      : '';
+    throw new Error('No merge base' + hint);
+  }
   return { ancestor, tip };
 }
 

@@ -7,9 +7,9 @@ branding:
 
 inputs:
   base:
-    description: 'Base Git ref to compare against (must be fetched locally, e.g. origin/main)'
+    description: 'Base Git ref to compare against (defaults to origin/<github.base_ref> on pull_request, else origin/main)'
     required: false
-    default: 'origin/main'
+    default: ''
   strict:
     description: 'Promote all 9 static AST rules to blocking severity'
     required: false
@@ -19,21 +19,48 @@ inputs:
     required: false
     default: 'false'
   json:
-    description: 'Output falsum.receipt.v1 JSON to stdout'
+    description: 'Output falsum.receipt.v1 JSON to stdout (overrides format)'
     required: false
     default: 'false'
-  node-version:
-    description: 'Node.js version to run Falsum (>=24)'
+  format:
+    description: 'Output format: github (default in Action), text, or json'
     required: false
-    default: '24'
+    default: ''
+  node-version:
+    description: 'Override Node.js version (by default reuses runner Node >=22.18, otherwise installs 24)'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
   steps:
+    - name: Detect existing Node.js runtime
+      id: check-node
+      shell: bash
+      env:
+        REQUESTED_NODE: ${{ inputs.node-version }}
+      run: |
+        if [ -n "$REQUESTED_NODE" ]; then
+          echo "needs_setup=true" >> "$GITHUB_OUTPUT"
+          echo "version=$REQUESTED_NODE" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if command -v node >/dev/null 2>&1; then
+          COMPAT="$(node -p 'const [a,b]=process.versions.node.split(".").map(Number); (a>22 || (a===22 && b>=18)) ? "ok" : "old"')"
+          if [ "$COMPAT" = "ok" ]; then
+            echo "needs_setup=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+        echo "needs_setup=true" >> "$GITHUB_OUTPUT"
+        echo "version=24" >> "$GITHUB_OUTPUT"
+
     - name: Setup Node.js for Falsum
-      uses: actions/setup-node@v4
+      if: steps.check-node.outputs.needs_setup == 'true'
+      uses: actions/setup-node@v7
       with:
-        node-version: ${{ inputs.node-version }}
+        node-version: ${{ steps.check-node.outputs.version }}
+        package-manager-cache: false
 
     - name: Install Falsum runtime dependencies
       shell: bash
@@ -49,9 +76,23 @@ runs:
         FALSUM_STRICT: ${{ inputs.strict }}
         FALSUM_NO_REPLAY: ${{ inputs.no-replay }}
         FALSUM_JSON: ${{ inputs.json }}
+        FALSUM_FORMAT: ${{ inputs.format }}
       run: |
+        if [ -z "$FALSUM_BASE" ]; then
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            FALSUM_BASE="origin/$GITHUB_BASE_REF"
+          else
+            FALSUM_BASE="origin/main"
+          fi
+        fi
         ARGS=(check --base "$FALSUM_BASE")
         if [ "$FALSUM_STRICT" = "true" ]; then ARGS+=(--strict); fi
         if [ "$FALSUM_NO_REPLAY" = "true" ]; then ARGS+=(--no-replay); fi
-        if [ "$FALSUM_JSON" = "true" ]; then ARGS+=(--json); fi
+        if [ "$FALSUM_JSON" = "true" ]; then
+          ARGS+=(--json)
+        elif [ -n "$FALSUM_FORMAT" ]; then
+          ARGS+=(--format "$FALSUM_FORMAT")
+        else
+          ARGS+=(--format github)
+        fi
         node --conditions=falsum-source "$ACTION_PATH/packages/cli/src/bin.ts" "${ARGS[@]}"

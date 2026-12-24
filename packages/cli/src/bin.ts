@@ -4,7 +4,10 @@ import { readFileSync } from 'node:fs';
 import { text } from 'node:stream/consumers';
 import { failure, type Receipt } from '@falsum/core';
 import { check } from './check.ts';
+import { compactSingleLine, formatGitHubAnnotations, writeGitHubStepSummary } from './github.ts';
 import { withRevisions } from './repository.ts';
+
+type OutputFormat = 'text' | 'json' | 'github';
 
 interface HookPayload {
   cwd?: string;
@@ -19,7 +22,7 @@ const VERSION: string = (
   }
 ).version;
 const USAGE =
-  'Usage: falsum check [--base <ref>] [--json] [--no-replay] [--strict]\n' +
+  'Usage: falsum check [--base <ref>] [--format <text|json|github>] [--json] [--no-replay] [--strict]\n' +
   '       falsum hook <claude-code|cursor> [--base <ref>] [--strict]\n' +
   '       falsum --version | --help';
 
@@ -34,7 +37,24 @@ if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
 }
 const hook = args[0] === 'hook';
 const cursor = hook && args[1] === 'cursor';
-const json = !hook && args.includes('--json');
+
+function detectFallbackFormat(argv: string[]): OutputFormat {
+  if (hook) return 'text';
+  if (argv.includes('--json')) return 'json';
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === '--format') {
+      const next = argv[i + 1];
+      if (next === 'json' || next === 'github' || next === 'text') return next;
+    } else if (a.startsWith('--format=')) {
+      const val = a.slice('--format='.length);
+      if (val === 'json' || val === 'github' || val === 'text') return val;
+    }
+  }
+  return 'text';
+}
+
+let outputFormat: OutputFormat = detectFallbackFormat(args);
 
 async function readHookPayload(): Promise<HookPayload> {
   if (!hook || process.stdin.isTTY) return {};
@@ -57,23 +77,22 @@ function resolveStartCwd(payload: HookPayload): string {
   return process.cwd();
 }
 
-function compactError(message: string): string {
-  return message
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(' | ');
-}
-
 function describe(result: Receipt): string {
   const lines = result.findings.map(
     (f) =>
       (f.severity === 'warn' ? '[warn] ' : '') +
-      f.file + ':' + f.line + ' ' + f.ruleId + ' ' + f.reason + (f.side === 'old' ? ' [base]' : ''),
+      compactSingleLine(f.file) +
+      ':' +
+      f.line +
+      ' ' +
+      f.ruleId +
+      ' ' +
+      compactSingleLine(f.reason) +
+      (f.side === 'old' ? ' [base]' : ''),
   );
   if (result.replay?.verdict === 'CONTRACT_DRIFT')
-    lines.push('CONTRACT_DRIFT ' + result.replay.reason);
-  for (const error of result.errors) lines.push('INFRA_ERROR ' + compactError(error));
+    lines.push('CONTRACT_DRIFT ' + compactSingleLine(result.replay.reason));
+  for (const error of result.errors) lines.push('INFRA_ERROR ' + compactSingleLine(error));
   return lines.join('\n');
 }
 
@@ -84,20 +103,38 @@ async function execute(payload: HookPayload): Promise<Receipt> {
     if (!cursor && target !== 'claude-code')
       throw new Error('Expected hook claude-code or hook cursor');
   } else if (command !== 'check')
-    throw new Error('Usage: falsum check [--base <ref>] [--json] [--no-replay] [--strict]');
+    throw new Error(USAGE);
   let base = 'main',
     noReplay = false,
-    strict = false;
+    strict = false,
+    sawJsonFlag = false;
+  let explicitFormat: OutputFormat | undefined;
+
   while (options.length) {
-    const option = options.shift();
+    const option = options.shift()!;
     if (option === '--base') {
       const value = options.shift();
       if (!value || value.startsWith('-')) throw new Error('Expected a Git ref after --base');
       base = value;
     } else if (option === '--strict') strict = true;
     else if (!hook && option === '--no-replay') noReplay = true;
-    else if (hook || option !== '--json') throw new Error('Unknown option: ' + option);
+    else if (!hook && option === '--json') sawJsonFlag = true;
+    else if (!hook && (option === '--format' || option.startsWith('--format='))) {
+      const value =
+        option === '--format' ? options.shift() : option.slice('--format='.length);
+      if (value !== 'text' && value !== 'json' && value !== 'github') {
+        throw new Error(
+          'Expected text, json, or github after --format' + (value ? ` (got "${value}")` : ''),
+        );
+      }
+      explicitFormat = value;
+    } else throw new Error('Unknown option: ' + option);
   }
+
+  if (sawJsonFlag && explicitFormat && explicitFormat !== 'json') {
+    throw new Error(`Cannot combine --json with --format ${explicitFormat}`);
+  }
+  outputFormat = sawJsonFlag ? 'json' : (explicitFormat ?? 'text');
 
   const startCwd = resolveStartCwd(payload);
   return withRevisions(base, hook, startCwd, async (snapshots) => {
@@ -134,8 +171,15 @@ const status = result.verdict === 'PASS' ? 0 : result.verdict === 'BLOCK' ? 1 : 
 if (cursor) {
   console.log(JSON.stringify(status ? { followup_message: describe(result) } : {}));
 } else {
-  if (json) console.log(JSON.stringify(result));
-  else if (status || (!hook && result.findings.length > 0)) console.error(describe(result));
+  if (outputFormat === 'json') {
+    console.log(JSON.stringify(result));
+  } else if (outputFormat === 'github') {
+    const out = formatGitHubAnnotations(result);
+    if (out) console.log(out);
+    writeGitHubStepSummary(result, VERSION);
+  } else if (status || (!hook && result.findings.length > 0)) {
+    console.error(describe(result));
+  }
   // Claude Code Stop hook loop-breaker: stop infinite retries on unfixable INFRA_ERROR
   // while ALWAYS blocking real cheats and CONTRACT_DRIFT even when stop_hook_active is true.
   const stopInfraLoop = hook && result.verdict === 'INFRA_ERROR' && payload.stop_hook_active === true;

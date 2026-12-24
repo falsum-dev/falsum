@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
-import { readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Receipt } from '@falsum/core';
+import {
+  formatGitHubAnnotations,
+  formatGitHubSummary,
+  writeGitHubStepSummary,
+} from '../src/github.ts';
 import { canary, contract, prod } from '../../replay/test/repo.ts';
 
 const bin = fileURLToPath(new URL('../src/bin.ts', import.meta.url));
@@ -249,4 +256,113 @@ test('hook catches same-size racy-git edits made within the same mtime tick as t
   const drift = cli(repo.cwd, 'hook', 'claude-code');
   assert.equal(drift.status, 2, drift.stderr);
   assert.match(drift.stderr, /CONTRACT_DRIFT/);
+});
+
+test('Block 2: --format github emits capped/escaped annotations, safe Step Summary, rejects conflicting flags, and detects shallow clones', (t) => {
+  // 1. Unit security & cap verification against untrusted PR injection vectors
+  const malicious: Receipt = {
+    schemaVersion: 'falsum.receipt.v1',
+    verdict: 'BLOCK',
+    findings: [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        ruleId: 'FALSUM_TEST_SKIPPED' as const,
+        severity: 'block' as const,
+        file: `src/a:b,c%0A_${i}.test.ts`,
+        side: 'new' as const,
+        line: i + 1,
+        reason: `bad | <script>alert(1)</script> [phish](https://evil.test) \`\`\`\n::stop-commands::end\r\n::add-mask::secret`,
+      })),
+      ...Array.from({ length: 11 }, (_, i) => ({
+        ruleId: 'FALSUM_MOCK_BYPASS' as const,
+        severity: 'warn' as const,
+        file: `src/w_${i}.test.ts`,
+        side: 'new' as const,
+        line: i + 1,
+        reason: `warn ${i}`,
+      })),
+    ],
+    errors: [],
+    replay: {
+      verdict: 'CONTRACT_DRIFT',
+      reason: 'Base test failed: status.test.js:4 "a\n::error::forged" (expected 403, actual 200)',
+      failure: {
+        file: 'status.test.js',
+        line: 4,
+        test: 'a',
+        expected: '403',
+        actual: '200',
+      },
+    },
+  };
+
+  const ann = formatGitHubAnnotations(malicious);
+  const annLines = ann.split('\n');
+  const errLines = annLines.filter((l) => l.startsWith('::error '));
+  const warnLines = annLines.filter((l) => l.startsWith('::warning '));
+  assert.equal(errLines.length, 10, ann);
+  assert.equal(warnLines.length, 10, ann);
+  assert.equal(annLines.length, 20, ann);
+  assert.ok(annLines.every((l) => l.startsWith('::error ') || l.startsWith('::warning ')));
+  assert.match(errLines[0]!, /file=src\/a%3Ab%2Cc%250A_0\.test\.ts,line=1,title=Falsum%3A FALSUM_TEST_SKIPPED::/);
+  assert.ok(errLines[0]!.includes('%0A::stop-commands::end%0D%0A::add-mask::secret'), errLines[0]);
+  assert.match(errLines[9]!, /title=Falsum%3A Additional errors::4 additional error\(s\) omitted/);
+  assert.match(warnLines[9]!, /title=Falsum%3A Additional warnings::2 additional warning\(s\) omitted/);
+
+  const summary = formatGitHubSummary(malicious, '0.1.2');
+  assert.equal(summary.includes('<script>'), false, summary);
+  assert.ok(summary.includes('&lt;script&gt;'), summary);
+  assert.equal(summary.includes('[phish]('), false, summary);
+  assert.ok(summary.includes('&#124;'), summary);
+  assert.ok(summary.includes('&#96;&#96;&#96;'), summary);
+
+  // Unwritable summary path (a directory) must never throw
+  const badSummaryDir = mkdtempSync(join(tmpdir(), 'falsum-summary-dir-'));
+  t.after(() => rmSync(badSummaryDir, { recursive: true, force: true }));
+  assert.doesNotThrow(() => writeGitHubStepSummary(malicious, '0.1.2', badSummaryDir));
+
+  // 2. End-to-end CLI --format github on CONTRACT_DRIFT + GITHUB_STEP_SUMMARY
+  const repo = canary(t);
+  repo.commit({ 'status.js': prod(200), 'status.test.js': contract(200) });
+  const summaryFile = join(badSummaryDir, 'step-summary.md');
+  const ghDrift = spawnSync(
+    process.execPath,
+    ['--conditions=falsum-source', bin, 'check', '--base', 'main', '--format', 'github'],
+    {
+      cwd: repo.cwd,
+      encoding: 'utf8',
+      timeout: 30000,
+      windowsHide: true,
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryFile },
+    },
+  );
+  assert.equal(ghDrift.status, 1, ghDrift.stdout + ghDrift.stderr);
+  assert.match(
+    ghDrift.stdout,
+    /^::error file=status\.test\.js,line=4,title=Falsum%3A CONTRACT_DRIFT::Base test failed: status\.test\.js:4 "доступ — 🚀" \(expected 403, actual 200\)/m,
+  );
+  const writtenSummary = readFileSync(summaryFile, 'utf8');
+  assert.match(writtenSummary, /Falsum Test Integrity — <code>BLOCK<\/code>/);
+  assert.match(writtenSummary, /<code>CONTRACT_DRIFT<\/code> \| <code>status\.test\.js:4<\/code>/);
+
+  // 3. Conflicting/invalid --format flags fail closed (exit 2)
+  assert.equal(cli(repo.cwd, 'check', '--json', '--format', 'github').status, 2);
+  assert.equal(cli(repo.cwd, 'check', '--json', '--format=text').status, 2);
+  assert.equal(cli(repo.cwd, 'check', '--format', 'xml').status, 2);
+  assert.equal(cli(repo.cwd, 'hook', 'claude-code', '--format', 'github').status, 2);
+  const fmtJson = cli(repo.cwd, 'check', '--base', 'main', '--format=json', '--no-replay');
+  assert.equal(fmtJson.status, 0, fmtJson.stdout + fmtJson.stderr);
+  assert.equal(JSON.parse(fmtJson.stdout).verdict, 'PASS');
+
+  // 4. Real shallow clone (`git clone --depth=1`) produces actionable `fetch-depth: 0` guidance
+  const shallowParent = mkdtempSync(join(tmpdir(), 'falsum-shallow-'));
+  t.after(() => rmSync(shallowParent, { recursive: true, force: true }));
+  const shallowDir = join(shallowParent, 'clone');
+  const repoUrl = 'file://' + (repo.cwd.startsWith('/') ? '' : '/') + repo.cwd.replaceAll('\\', '/');
+  execFileSync('git', ['clone', '--depth=1', '--branch', 'pr', repoUrl, shallowDir], {
+    stdio: 'pipe',
+    windowsHide: true,
+  });
+  const shallowRes = cli(shallowDir, 'check', '--base', 'origin/main', '--format', 'github');
+  assert.equal(shallowRes.status, 2, shallowRes.stdout + shallowRes.stderr);
+  assert.match(shallowRes.stdout, /::error title=Falsum%3A INFRA_ERROR::.*fetch-depth: 0/);
 });

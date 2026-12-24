@@ -354,9 +354,20 @@ try {
 
   const drift = runBin(falsumBin, ['check', '--base', 'main', '--json'], repo);
   assert.equal(drift.status, 1, `Expected exit 1 CONTRACT_DRIFT:\n${drift.stdout}\n${drift.stderr}`);
-  const driftJson = JSON.parse(drift.stdout) as { verdict: string; replay?: { verdict: string } };
+  const driftJson = JSON.parse(drift.stdout) as {
+    verdict: string;
+    replay?: { verdict: string; failure?: { file?: string; line?: number; expected?: string; actual?: string } };
+  };
   assert.equal(driftJson.verdict, 'BLOCK');
   assert.equal(driftJson.replay?.verdict, 'CONTRACT_DRIFT');
+  assert.equal(driftJson.replay?.failure?.file, 'auth.test.js');
+  assert.equal(driftJson.replay?.failure?.line, 4);
+  assert.equal(driftJson.replay?.failure?.expected, '403');
+  assert.equal(driftJson.replay?.failure?.actual, '200');
+
+  const driftGh = runBin(falsumBin, ['check', '--base', 'main', '--format', 'github'], repo);
+  assert.equal(driftGh.status, 1, driftGh.stdout + driftGh.stderr);
+  assert.match(driftGh.stdout, /^::error file=auth\.test\.js,line=4,title=Falsum%3A CONTRACT_DRIFT::/m);
 
   // Case B: Layer 1 FALSUM_TEST_SKIPPED + Claude Code hook exit 2
   writeFileSync(

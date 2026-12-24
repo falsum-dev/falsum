@@ -1,0 +1,4 @@
+profile = "default"
+replay = true
+command = ["npm", "run", "test:unit"]
+timeoutMs = 120000
