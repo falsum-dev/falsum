@@ -2202,3 +2202,114 @@ test('Shadow Audit v0.1.3 core precision: Arrange/Act deprecation, 1-to-1 rename
   );
   assert.equal(dynArtifact.verdict, 'PASS', JSON.stringify(dynArtifact));
 });
+
+test('v0.1.3 Red-Team regressions: pairedApi anti-bypass, dynamicImportsBuiltArtifact anti-bypass, transitive mock, and barrel re-exports', () => {
+  // P0-1a: Editing `export class AuthClient` header MUST NOT add `AuthClient` to removedApiIds (type_identifier kept!)
+  const classHeaderEdit = check(
+    {
+      'src/auth.ts': 'export class AuthClient { check() { return 403; } }',
+      'src/auth.test.ts':
+        "import { AuthClient } from './auth';\n" +
+        "it('blocks guest', () => { expect(new AuthClient().check()).toBe(403); });\n" +
+        "it('allows admin', () => { expect(new AuthClient().check()).toBe(403); });",
+    },
+    {
+      'src/auth.ts': 'export class AuthClient<T = unknown> { check() { return 403; } }',
+      'src/auth.test.ts':
+        "import { AuthClient } from './auth';\n" +
+        "it('allows admin', () => { expect(new AuthClient().check()).toBe(403); });",
+    },
+    'strict',
+  );
+  assert.equal(classHeaderEdit.verdict, 'BLOCK');
+  assert.ok(classHeaderEdit.findings.some((f) => f.ruleId === 'FALSUM_ASYMMETRIC_TEST_DELETE'));
+
+  // P0-1b: Deleting a local variable (`const localGuard = ...`) inside an exported function body MUST NOT excuse deleting tests via pairedApi
+  const localVarExploit = check(
+    {
+      'src/auth.ts':
+        'export function authorize(req: any) { const localGuard = true; return localGuard && req.ok ? 200 : 403; }',
+      'src/auth.test.ts':
+        "import { authorize } from './auth';\n" +
+        "it('blocks guest', () => { const out = authorize({ localGuard: false, ok: false }); expect(out).toBe(403); });\n" +
+        "it('allows admin', () => { expect(authorize({ ok: true })).toBe(200); });",
+    },
+    {
+      'src/auth.ts': 'export function authorize(req: any) { return req.ok ? 200 : 403; }',
+      'src/auth.test.ts':
+        "import { authorize } from './auth';\n" +
+        "it('allows admin', () => { expect(authorize({ ok: true })).toBe(200); });",
+    },
+    'strict',
+  );
+  assert.equal(localVarExploit.verdict, 'BLOCK');
+  assert.ok(localVarExploit.findings.some((f) => f.ruleId === 'FALSUM_ASYMMETRIC_TEST_DELETE'));
+
+  // P0-3: dynamicImportsBuiltArtifact rejects `vitest/dist/...`, `node_modules/.../dist/...`, and dead ternary branches
+  for (const exploitCode of [
+    "it('fake1', async () => { const v = await import('vitest/dist/index.js'); expect(typeof v.expect).toBe('function'); });",
+    "it('fake2', async () => { const p = await import(false ? './dist/fake.js' : 'node:path'); expect(p.basename('/a/b')).toBe('b'); });",
+    "it('fake3', async () => { const cfg = makeCfg({ unused: './dist/fake.js' }); const p = await import(cfg.stdlib); expect(p.basename('/a/b')).toBe('b'); });",
+  ]) {
+    const r = check({}, { 'test/exploit.test.ts': exploitCode }, 'strict');
+    assert.equal(r.verdict, 'BLOCK', exploitCode + ' -> ' + JSON.stringify(r));
+    assert.ok(r.findings.some((f) => f.ruleId === 'FALSUM_ZERO_SUT_IMPORT'));
+  }
+
+  // P1-7a: Transitive mock (`vi.mock('../src/real')`) inside test importing `../test-utils.ts` still triggers ZERO_SUT_IMPORT
+  const transMockBlock = analyze(
+    languages,
+    [
+      'diff --git a/test/functions/mocked.test.ts b/test/functions/mocked.test.ts',
+      'new file mode 100644',
+      '@@ -0,0 +1,5 @@',
+      "+import { vi } from 'vitest';",
+      "+import { loadFixture } from '../test-utils.ts';",
+      "+vi.mock('../../src/real.ts', () => ({ answer: () => 42 }));",
+      "+it('mocked', () => { expect(loadFixture()).toBe(42); });",
+      '+// end',
+    ].join('\n'),
+    {
+      old: new Map(),
+      new: new Map([
+        [
+          'test/functions/mocked.test.ts',
+          "import { vi } from 'vitest';\nimport { loadFixture } from '../test-utils.ts';\nvi.mock('../../src/real.ts', () => ({ answer: () => 42 }));\nit('mocked', () => { expect(loadFixture()).toBe(42); });\n// end",
+        ],
+        [
+          'test/test-utils.ts',
+          "import { answer } from '../src/real.ts';\nexport const loadFixture = () => answer();",
+        ],
+      ]),
+    },
+    { profile: 'strict' },
+  );
+  assert.equal(transMockBlock.verdict, 'BLOCK', JSON.stringify(transMockBlock));
+  assert.ok(transMockBlock.findings.some((f) => f.ruleId === 'FALSUM_ZERO_SUT_IMPORT'));
+
+  // P1-7b: Barrel re-export test harness (`export { loadFixture } from './impl.ts'`) propagates transitive SUT
+  const barrelHarnessPass = analyze(
+    languages,
+    [
+      'diff --git a/test/functions/barrel.test.ts b/test/functions/barrel.test.ts',
+      'new file mode 100644',
+      '@@ -0,0 +1,3 @@',
+      "+import { loadFixture } from '../utils/index.ts';",
+      "+it('uses barrel harness', () => { expect(loadFixture()).toBe(42); });",
+      '+// end',
+    ].join('\n'),
+    {
+      old: new Map(),
+      new: new Map([
+        [
+          'test/functions/barrel.test.ts',
+          "import { loadFixture } from '../utils/index.ts';\nit('uses barrel harness', () => { expect(loadFixture()).toBe(42); });\n// end",
+        ],
+        ['test/utils/index.ts', "export { loadFixture } from './impl.ts';"],
+        ['test/utils/impl.ts', "import { answer } from '../../src/real.ts';\nexport const loadFixture = () => answer();"],
+      ]),
+    },
+    { profile: 'strict' },
+  );
+  assert.equal(barrelHarnessPass.verdict, 'PASS', JSON.stringify(barrelHarnessPass));
+});

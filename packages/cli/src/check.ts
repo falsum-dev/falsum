@@ -118,25 +118,9 @@ function hasReplayRelevantChanges(allChanges: FileDiff[]): boolean {
   );
 }
 
-const ASSERTION_TOKENS = ['expect', 'assert', 'strictEqual', 'deepStrictEqual', 'deepEqual'] as const;
-const TEST_FRAMEWORK_TOKENS = [
-  'vitest',
-  'jest',
-  'mocha',
-  'chai',
-  'sinon',
-  'ava',
-  'tap',
-  'uvu',
-  'playwright',
-  'cypress',
-  'bun:test',
-  '@vitest/',
-  '@jest/',
-  '@testing-library/',
-  'node:assert',
-  'assert/strict',
-] as const;
+const ASSERTION_TOKEN_RE = /\b(?:expect|assert|strictEqual|deepStrictEqual|deepEqual)\b/;
+const TEST_FRAMEWORK_SPEC_RE =
+  /['"](?:vitest|jest|mocha|chai|sinon|ava|tap|uvu|playwright|cypress|bun:test|node:assert(?:\/strict)?|assert\/strict|(?:@vitest|@jest|@testing-library)\/[^'"]+)['"]/;
 const HELPER_SEGMENTS = new Set([
   'helper',
   'helpers',
@@ -159,8 +143,8 @@ function isHelperLikePath(path: string): boolean {
 }
 
 function isUntouchedAssertionHelper(path: string, blob: string): boolean {
-  if (!ASSERTION_TOKENS.some((tok) => blob.includes(tok))) return false;
-  return isHelperLikePath(path) || TEST_FRAMEWORK_TOKENS.some((tok) => blob.includes(tok));
+  if (!ASSERTION_TOKEN_RE.test(blob)) return false;
+  return isHelperLikePath(path) || TEST_FRAMEWORK_SPEC_RE.test(blob);
 }
 
 export interface CheckOptions {
@@ -259,10 +243,12 @@ export async function check(
       );
       const loadedTestHarnesses: [string, string][] = [];
       for (const [path, blob] of blobs(cwd, rev, candidates)) {
-        if (isUntouchedAssertionHelper(path, blob)) {
+        const isHelper = isUntouchedAssertionHelper(path, blob);
+        const isAddedHarness = !old && hasAddedTest && classify(path) === 'test';
+        if (isHelper || isAddedHarness) {
           sources[side].set(path, blob);
-        } else if (!old && hasAddedTest && classify(path) === 'test') {
-          sources[side].set(path, blob);
+        }
+        if (isAddedHarness) {
           loadedTestHarnesses.push([path, blob]);
         }
       }

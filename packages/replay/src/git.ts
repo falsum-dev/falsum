@@ -127,7 +127,18 @@ export function helperStems(modulePaths: Iterable<string>): string[] {
     const stem = basename(moduleKey(p));
     if (stem) stems.add(stem);
     if (/^index\.[^.]+$/i.test(basename(p))) {
-      for (const token of ["'.'", '"."', "'..'", '".."', "'./'", '"./"', "'../'", '"../"']) {
+      for (const token of [
+        "'.'",
+        '"."',
+        "'..'",
+        '".."',
+        "'./'",
+        '"./"',
+        "'../",
+        '"../',
+        "..'",
+        '.."',
+      ]) {
         stems.add(token);
       }
     }

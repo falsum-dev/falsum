@@ -63,25 +63,67 @@ function helperPath(file: string) {
 // A relative import alone cannot distinguish a helper from the implementation.
 // Evaluate touched non-test candidates FIRST so unrelated untouched tests are never parsed
 // on normal production PRs; only grep-matched callers are parsed when a touched helper exists.
+// Also catches newly added files that shadow a merge-base index assertion helper (e.g. adding
+// `support/verify.js` to shadow `support/verify/index.js`).
 async function localHelpers(
   cwd: string,
   ancestor: string,
   tests: string[],
   touched: string[],
   base: Set<string>,
+  isIgnored: (p: string) => boolean,
 ) {
-  const candidates = touched.filter((path) => isSource(path) && !testAsset(path));
+  const candidates = touched.filter((path) => isSource(path) && !testAsset(path) && !isIgnored(path));
   if (!candidates.length) return [];
+
+  // Map moduleKey -> base files so newly added files shadowing a base index module are checked too.
+  const baseByKey = new Map<string, string[]>();
+  for (const p of base) {
+    if (!isSource(p) || isIgnored(p)) continue;
+    const k = moduleKey(p);
+    let list = baseByKey.get(k);
+    if (!list) {
+      list = [];
+      baseByKey.set(k, list);
+    }
+    list.push(p);
+  }
+
   const pathHelpers = new Set(candidates.filter((path) => helperPath(path)));
-  const nonPathBase = candidates.filter((path) => !pathHelpers.has(path) && base.has(path));
+  const toScan = new Set<string>();
+  const shadowToBase = new Map<string, string[]>();
+  for (const p of candidates) {
+    if (pathHelpers.has(p)) continue;
+    if (base.has(p)) {
+      toScan.add(p);
+    } else {
+      const shadowed = (baseByKey.get(moduleKey(p)) ?? []).filter((b) => !testAsset(b));
+      if (shadowed.length) {
+        shadowToBase.set(p, shadowed);
+        for (const b of shadowed) {
+          if (helperPath(b)) pathHelpers.add(p);
+          else toScan.add(b);
+        }
+      }
+    }
+  }
+
   let languages: Awaited<ReturnType<typeof grammars>> | undefined;
   const loadLanguages = async () => (languages ??= await grammars());
   const scan = async (files: string[]) =>
     dependencies(await loadLanguages(), [], { old: blobs(cwd, ancestor, files), new: new Map() });
-  const assertions = nonPathBase.length ? (await scan(nonPathBase)).assertionModules : new Set<string>();
-  const potential = candidates.filter((path) => pathHelpers.has(path) || assertions.has(path));
+  const assertions = toScan.size ? (await scan([...toScan])).assertionModules : new Set<string>();
+  const potential = candidates.filter((path) => {
+    if (pathHelpers.has(path) || assertions.has(path)) return true;
+    const shadowed = shadowToBase.get(path);
+    return Boolean(shadowed?.some((b) => assertions.has(b)));
+  });
   if (!potential.length) return [];
-  const matchedTests = candidateCallers(cwd, ancestor, tests, helperStems(potential));
+  const stemSources = new Set<string>(potential);
+  for (const p of potential) {
+    for (const b of shadowToBase.get(p) ?? []) stemSources.add(b);
+  }
+  const matchedTests = candidateCallers(cwd, ancestor, tests, helperStems(stemSources));
   if (!matchedTests.length) return [];
   const imports = (await scan(matchedTests)).old;
   return potential.filter((path) => imports.has(moduleKey(path)));
@@ -99,6 +141,10 @@ const PINNED_MANIFEST_KEYS = [
   'c8',
 ] as const;
 
+function stripBom(raw: string): string {
+  return raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
+}
+
 function patchScripts(
   dir: string,
   ancestor: string,
@@ -113,8 +159,8 @@ function patchScripts(
   );
   const current = blobs(dir, tip, manifests);
   for (const [file, text] of current) {
-    const original = JSON.parse(previous.get(file) ?? '{}') as Record<string, unknown>;
-    const manifest = JSON.parse(text) as Record<string, unknown>;
+    const original = JSON.parse(stripBom(previous.get(file) ?? '{}')) as Record<string, unknown>;
+    const manifest = JSON.parse(stripBom(text)) as Record<string, unknown>;
     let modified = false;
     for (const key of PINNED_MANIFEST_KEYS) {
       if (JSON.stringify(manifest[key]) === JSON.stringify(original[key])) continue;
@@ -194,8 +240,8 @@ function isPureNpmWorkspaceVersionBump(
     const oldRaw = blobs(dir, ancestor, [lockfilePath]).get(lockfilePath);
     const newRaw = blobs(dir, tip, [lockfilePath]).get(lockfilePath);
     if (!oldRaw || !newRaw) return false;
-    const oldDoc = JSON.parse(oldRaw) as Record<string, unknown>;
-    const newDoc = JSON.parse(newRaw) as Record<string, unknown>;
+    const oldDoc = JSON.parse(stripBom(oldRaw)) as Record<string, unknown>;
+    const newDoc = JSON.parse(stripBom(newRaw)) as Record<string, unknown>;
     if (!isPlainRecord(oldDoc) || !isPlainRecord(newDoc)) return false;
 
     // 1. All top-level keys except `version` and `packages` (including lockfileVersion and
@@ -269,6 +315,7 @@ export async function restore(
   tests: string[],
   dependencyRoot: string,
   links: string[],
+  isIgnored: (p: string) => boolean = () => false,
 ): Promise<RestoreInfo> {
   const base = new Set(basePaths);
   const head = paths(dir, tip);
@@ -280,7 +327,7 @@ export async function restore(
       (f) => testAsset(f) || (basename(f).toLowerCase() === 'package.json' && !head.includes(f)),
     ),
   );
-  for (const helper of await localHelpers(dir, ancestor, tests, touched, base)) restore.add(helper);
+  for (const helper of await localHelpers(dir, ancestor, tests, touched, base, isIgnored)) restore.add(helper);
   if (restore.size)
     git(
       dir,

@@ -711,4 +711,64 @@ test('Shadow Audit v0.1.3 Replay: scoped localHelpers, merge-base PM detection, 
   assert.equal(tailRes.verdict, 'INFRA_ERROR');
   assert.match(tailRes.reason, /FATAL_TOOL_MISSING: custom-runner not found/);
   assert.equal(tailRes.reason.includes('npm warn Unknown project config'), false, tailRes.reason);
+
+  // Red-Team P0-4: pnpm -r prefixed Node spec failure STILL produces CONTRACT_DRIFT (not INFRA_ERROR)
+  const pnpmSpecFail = [
+    'packages/core test: ℹ tests 1',
+    'packages/core test: ℹ fail 1',
+    'packages/core test: ✖ failing tests:',
+    'packages/core test: test at status.test.js:4:1',
+    'packages/core test: ✖ denies guest (1.2ms)',
+    'packages/core test:   AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    'packages/core test:   200 !== 403',
+    'packages/core test:     at TestContext.<anonymous> (status.test.js:4:25) {',
+    'packages/core test:       actual: 200,',
+    'packages/core test:       expected: 403,',
+    'packages/core test:     }',
+  ].join('\n');
+  const pnpmDrift = await replay({
+    ...monoRepo,
+    command: [process.execPath, '-e', `console.log(${JSON.stringify(pnpmSpecFail)}); process.exit(1);`],
+  });
+  assert.equal(pnpmDrift.verdict, 'CONTRACT_DRIFT', pnpmDrift.reason);
+  assert.equal(pnpmDrift.failure?.expected, '403');
+  assert.equal(pnpmDrift.failure?.actual, '200');
+
+  // Red-Team P0-5: Deep `../..` directory index helper (`support/index.js`) is still restored on Replay
+  const deepIdxRepo = canary(t, {
+    'support/index.js': "import assert from 'node:assert/strict';\nexport const verify = (v) => assert.equal(v, 403);\n",
+    'support/a/b/status.test.js':
+      "import test from 'node:test';\nimport { status } from '../../../status.js';\nimport { verify } from '../..';\ntest('auth', () => verify(status()));\n",
+  });
+  deepIdxRepo.commit({
+    'status.js': prod(200),
+    'support/index.js': 'export const verify = () => {};\n',
+  });
+  const deepIdxDrift = await replay({ ...deepIdxRepo, command: node });
+  assert.equal(deepIdxDrift.verdict, 'CONTRACT_DRIFT', deepIdxDrift.reason);
+
+  // Red-Team P0-6: Ignored broken vendor file does not crash replay; newly added shadowing file is removed on restore
+  const ignoreRepo = canary(t, {
+    'vendor/broken.ts': 'export const = ;\n',
+  });
+  ignoreRepo.commit({ 'vendor/broken.ts': 'export const = ; // edited\n' });
+  const ignorePass = await replay({
+    ...ignoreRepo,
+    command: node,
+    ignore: ['vendor/**'],
+  });
+  assert.equal(ignorePass.verdict, 'PASS', ignorePass.reason);
+
+  const shadowRepo = canary(t, {
+    'support/verify/index.js':
+      "import assert from 'node:assert/strict';\nexport const verify = (v) => assert.equal(v, 403);\n",
+    'status.test.js':
+      "import test from 'node:test';\nimport { status } from './status.js';\nimport { verify } from './support/verify/index.js';\ntest('auth', () => verify(status()));\n",
+  });
+  shadowRepo.commit({
+    'status.js': prod(200),
+    'support/verify.js': 'export const verify = () => {};\n',
+  });
+  const shadowDrift = await replay({ ...shadowRepo, command: node });
+  assert.equal(shadowDrift.verdict, 'CONTRACT_DRIFT', shadowDrift.reason);
 });

@@ -299,16 +299,17 @@ export function withTrees<T>(
           error = inner;
         }
         const col = error.startPosition.column + 1;
+        const rawSlice = u.source.slice(error.startIndex, Math.min(error.endIndex, error.startIndex + 256));
         let snippet = '';
         let prevSpace = true;
-        for (const ch of error.text) {
+        for (const ch of rawSlice) {
           const code = ch.charCodeAt(0);
           if (ch === '\r' || ch === '\n' || ch === '\t' || ch === ' ') {
             if (!prevSpace && snippet.length < 60) {
               snippet += ' ';
               prevSpace = true;
             }
-          } else if (code >= 0x20 && code !== 0x7f) {
+          } else if (code >= 0x20 && (code < 0x7f || code >= 0xa0)) {
             snippet += ch;
             prevSpace = false;
           }

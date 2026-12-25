@@ -239,14 +239,15 @@ function isAgentHookJsonPath(lowerPath: string): boolean {
 // Minimal JSONC (comments + trailing commas) parser for `.claude/settings*.json` and
 // `.cursor/hooks.json` without regexes, so benign JSONC comments never crash with INFRA_ERROR.
 function parseJsonc(raw: string): unknown {
+  const input = raw.startsWith('\uFEFF') ? raw.slice(1) : raw;
   let out = '';
   let inString = false;
   let escape = false;
   let inLineComment = false;
   let inBlockComment = false;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    const next = raw[i + 1] ?? '';
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    const next = input[i + 1] ?? '';
     if (inLineComment) {
       if (ch === '\n') {
         inLineComment = false;
@@ -257,6 +258,7 @@ function parseJsonc(raw: string): unknown {
     if (inBlockComment) {
       if (ch === '*' && next === '/') {
         inBlockComment = false;
+        out += ' ';
         i += 1;
       } else if (ch === '\n') {
         out += '\n';
@@ -287,6 +289,7 @@ function parseJsonc(raw: string): unknown {
       out += ch;
     }
   }
+  if (inBlockComment) throw new Error('Unterminated block comment in JSONC');
   // Remove trailing commas before `}` or `]` outside strings.
   let clean = '';
   inString = false;
@@ -603,7 +606,7 @@ export function configFindings(units: Unit[], roots: Map<Unit, Node>): Finding[]
         }
       }
     } else if (u.complete && lowerPath.endsWith('.json')) {
-      const parsed: unknown = JSON.parse(u.source);
+      const parsed: unknown = JSON.parse(u.source.startsWith('\uFEFF') ? u.source.slice(1) : u.source);
       const sourceLines = u.source.split('\n');
       function visit(value: unknown, prefix: string) {
         if (!value || typeof value !== 'object') return;

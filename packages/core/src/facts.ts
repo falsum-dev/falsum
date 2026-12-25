@@ -148,6 +148,17 @@ function runtimeImports(root: Node) {
       imports.set(spec, new Map());
     }
   }
+  // Also record runtime re-exports (`export { x } from './harness'`, `export * from './harness'`)
+  // so barrel test-harness modules propagate transitive SUT imports cleanly.
+  for (const n of descendants(root, 'export_statement')) {
+    if (n.children.some((c) => c?.type === 'type')) continue;
+    const spec = literal(field(n, 'source'));
+    if (!spec) continue;
+    const specs = descendants(n, 'export_specifier');
+    const hasRuntimeSpec = specs.some((s) => !s.children.some((c) => c?.type === 'type'));
+    if (specs.length > 0 && !hasRuntimeSpec) continue;
+    if (!imports.has(spec)) imports.set(spec, new Map());
+  }
   for (const c of descendants(root, 'call_expression')) {
     if (!['require', 'import'].includes(field(c, 'function')?.text ?? '')) continue;
     const spec = args(c)[0];
@@ -271,6 +282,15 @@ function isBuildArtifactPath(raw: string): boolean {
 
 function isDynamicBuiltArtifactPath(raw: string): boolean {
   const norm = raw.replaceAll('\\', '/').toLowerCase();
+  if (
+    !norm ||
+    norm.startsWith('http://') ||
+    norm.startsWith('https://') ||
+    norm.startsWith('node_modules/') ||
+    norm.includes('/node_modules/')
+  ) {
+    return false;
+  }
   const buildDirs = [
     'dist/',
     'build/',
@@ -280,6 +300,11 @@ function isDynamicBuiltArtifactPath(raw: string): boolean {
     '.next/',
     '.svelte-kit/',
   ];
+  const isLocal =
+    norm.startsWith('./') ||
+    norm.startsWith('../') ||
+    buildDirs.some((d) => norm.startsWith(d));
+  if (!isLocal) return false;
   const inDir = buildDirs.some(
     (d) =>
       norm.startsWith(d) ||
@@ -291,6 +316,52 @@ function isDynamicBuiltArtifactPath(raw: string): boolean {
   return ['.js', '.mjs', '.cjs'].some((ext) => norm.endsWith(ext));
 }
 
+function resolveBuiltArtifactExpr(root: Node, expr: Node, depth = 0): string | undefined {
+  if (depth > 3) return undefined;
+  const cur = unwrap(expr);
+  if (!cur) return undefined;
+  if (cur.type === 'string') return literal(cur);
+  if (cur.type === 'member_expression') {
+    const prop = literal(field(cur, 'property'));
+    if (prop === 'href' || prop === 'pathname') {
+      return resolveBuiltArtifactExpr(root, field(cur, 'object')!, depth + 1);
+    }
+    return undefined;
+  }
+  if (cur.type === 'identifier') {
+    const decl = descendants(root, 'variable_declarator').findLast(
+      (n) => n.startIndex < cur.startIndex && field(n, 'name')?.text === cur.text,
+    );
+    const val = decl && field(decl, 'value');
+    return val ? resolveBuiltArtifactExpr(root, val, depth + 1) : undefined;
+  }
+  if (cur.type === 'new_expression') {
+    const ctor = chain(field(cur, 'constructor')).join('.');
+    const a = args(cur);
+    if (ctor === 'URL' && a[0] && a[1]?.text === 'import.meta.url') {
+      return resolveBuiltArtifactExpr(root, a[0], depth + 1);
+    }
+    return undefined;
+  }
+  if (cur.type === 'call_expression') {
+    const fnChain = chain(field(cur, 'function'));
+    const tail = fnChain.at(-1) ?? '';
+    const a = args(cur);
+    if ((tail === 'fileURLToPath' || tail === 'pathToFileURL') && a[0]) {
+      return resolveBuiltArtifactExpr(root, a[0], depth + 1);
+    }
+    if ((tail === 'join' || tail === 'resolve') && a.length) {
+      const parts: string[] = [];
+      for (const item of a) {
+        const part = resolveBuiltArtifactExpr(root, item, depth + 1);
+        if (part) parts.push(part);
+      }
+      return parts.length ? parts.join('/') : undefined;
+    }
+  }
+  return undefined;
+}
+
 function dynamicImportsBuiltArtifact(root: Node, calls: Node[], hasStrictCheck: boolean): boolean {
   if (!hasStrictCheck) return false;
   for (const c of calls) {
@@ -298,20 +369,8 @@ function dynamicImportsBuiltArtifact(root: Node, calls: Node[], hasStrictCheck: 
     if (fn?.type !== 'import') continue;
     const arg = args(c)[0];
     if (!arg) continue;
-    const candidates = resolveStaticStringsInNode(root, arg);
-    for (const id of [
-      ...(arg.type === 'identifier' ? [arg] : []),
-      ...descendants(arg, 'identifier'),
-    ]) {
-      const decl = descendants(root, 'variable_declarator').find(
-        (n) => n.startIndex < arg.startIndex && field(n, 'name')?.text === id.text,
-      );
-      const val = decl && unwrap(field(decl, 'value'));
-      if (val && (val.type === 'new_expression' || val.type === 'call_expression')) {
-        for (const s of descendants(val, 'string')) candidates.push(literal(s));
-      }
-    }
-    if (candidates.some(isDynamicBuiltArtifactPath)) return true;
+    const resolved = resolveBuiltArtifactExpr(root, arg);
+    if (resolved && isDynamicBuiltArtifactPath(resolved)) return true;
   }
   return false;
 }
@@ -1556,11 +1615,30 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
     }
   }
 
-  const sutModuleMemo = new Map<string, boolean>();
-  const moduleHasRuntimeSut = (side: Side, mkey: string, visiting = new Set<string>()): boolean => {
+  const mockedByModule = new Map<string, Set<string>>();
+  for (const [u, root] of roots) {
+    if (classify(u.path) === 'test') {
+      const sk = u.side + ':' + moduleKey(u.path);
+      const fk = u.side + ':' + fileKeyOf(u);
+      const fileMocks = mockedByFile.get(fk);
+      if (fileMocks?.size) {
+        let modMocks = mockedByModule.get(sk);
+        if (!modMocks) {
+          modMocks = new Set<string>();
+          mockedByModule.set(sk, modMocks);
+        }
+        for (const m of fileMocks) modMocks.add(m);
+      }
+    }
+  }
+
+  const moduleHasRuntimeSut = (
+    side: Side,
+    mkey: string,
+    activeMocks: ReadonlySet<string>,
+    visiting = new Set<string>(),
+  ): boolean => {
     const sk = side + ':' + mkey;
-    const cached = sutModuleMemo.get(sk);
-    if (cached !== undefined) return cached;
     if (visiting.has(sk)) return false;
     visiting.add(sk);
     const modImports = importsByModule.get(sk);
@@ -1569,6 +1647,8 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
       visiting.delete(sk);
       return false;
     }
+    const ownMocks = mockedByModule.get(sk);
+    const combinedMocks = ownMocks?.size ? new Set([...activeMocks, ...ownMocks]) : activeMocks;
     const modRuntimeIds = runtimeIdsByModule.get(sk);
     let result = false;
     for (const [spec, bindings] of modImports) {
@@ -1579,6 +1659,7 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
       if (!hasUse) continue;
       const targetKey = resolveLocal(modPath, spec);
       if (targetKey) {
+        if (hasMatchingKey(combinedMocks, targetKey)) continue;
         const targetSideKey = side + ':' + targetKey;
         const targetExported = helpers.get(targetSideKey);
         const targetAllHelpers =
@@ -1590,7 +1671,7 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
           result = true;
           break;
         }
-        if (moduleHasRuntimeSut(side, targetKey, visiting)) {
+        if (moduleHasRuntimeSut(side, targetKey, combinedMocks, visiting)) {
           result = true;
           break;
         }
@@ -1600,7 +1681,6 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
       }
     }
     visiting.delete(sk);
-    if (!visiting.size) sutModuleMemo.set(sk, result);
     return result;
   };
 
@@ -1668,8 +1748,8 @@ export function collect(roots: Map<Unit, Node>, findings: Finding[]): Case[] {
             if (bindings.size > 0 && !isCollabModule) {
               importedLocalProdKeys.add(key);
             }
-          } else if (!hasMatchingKey(mockedKeys, key) && moduleHasRuntimeSut(u.side, key)) {
-            // Local test harness (e.g. `../test-utils.ts`) that transitively imports a real runtime SUT
+          } else if (!hasMatchingKey(mockedKeys, key) && moduleHasRuntimeSut(u.side, key, mockedKeys)) {
+            // Local test harness (e.g. `../test-utils.ts`) that transitively imports an unmocked runtime SUT
             sut = true;
           }
         }

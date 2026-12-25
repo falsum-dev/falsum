@@ -86,6 +86,9 @@ type AllowedPm = 'bun' | 'pnpm' | 'yarn' | 'npm';
 
 interface RootManifest {
   packageManager?: string;
+  devEngines?: {
+    packageManager?: { name?: unknown; version?: unknown } | Array<{ name?: unknown; version?: unknown }>;
+  };
   scripts?: Record<string, unknown>;
 }
 
@@ -94,7 +97,7 @@ function readAncestorManifest(cwd: string, ancestor: string, basePaths: string[]
   try {
     const raw = blobs(cwd, ancestor, ['package.json']).get('package.json');
     if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw.startsWith('\uFEFF') ? raw.slice(1) : raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     return parsed as RootManifest;
   } catch {
@@ -114,8 +117,17 @@ function detectMergeBasePm(
     return { pm: 'npm', source: 'package-lock.json' };
   }
   const pmField = typeof manifest?.packageManager === 'string' ? manifest.packageManager.trim() : '';
+  const pmLower = pmField.toLowerCase();
   for (const allowed of ['bun', 'pnpm', 'yarn', 'npm'] as const) {
-    if (pmField.startsWith(allowed + '@')) return { pm: allowed, source: `packageManager "${pmField}"` };
+    if (pmLower.startsWith(allowed + '@')) return { pm: allowed, source: `packageManager "${pmField}"` };
+  }
+  const devPm = manifest?.devEngines?.packageManager;
+  const devEntries = Array.isArray(devPm) ? devPm : devPm ? [devPm] : [];
+  for (const entry of devEntries) {
+    const nm = typeof entry?.name === 'string' ? entry.name.trim().toLowerCase() : '';
+    if (nm === 'bun' || nm === 'pnpm' || nm === 'yarn' || nm === 'npm') {
+      return { pm: nm, source: `devEngines.packageManager "${nm}"` };
+    }
   }
   return { pm: 'npm', source: 'default' };
 }
@@ -202,6 +214,7 @@ export async function replay(options: ReplayOptions): Promise<Result> {
         tests,
         options.dependencyRoot ?? cwd,
         links,
+        isIgnored,
       );
       outcome = await run(dir, command, timeoutMs);
       if (outcome.verdict === 'INFRA_ERROR') {
@@ -212,7 +225,7 @@ export async function replay(options: ReplayOptions): Promise<Result> {
             reason: `${outcome.reason} (note: ${lockNote})`,
             hint: outcome.hint ?? `Re-install dependencies or verify in CI where ${restoreInfo.lockfileChanged} is installed cleanly.`,
           };
-        } else if (!outcome.hint && !options.command?.length && /\bENOENT\b/.test(outcome.reason)) {
+        } else if (!options.command?.length && /\bENOENT\b/.test(outcome.reason)) {
           outcome = {
             ...outcome,
             hint: `Detected "${detected.pm}" from merge-base ${detected.source}, but "${detected.pm}" is not installed on PATH. Install ${detected.pm} or set command = [...] in .falsum.toml.`,

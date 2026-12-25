@@ -149,6 +149,15 @@ try {
         `${pkg.name} tarball missing compiled dist/*.d.ts`,
       );
     }
+    if (pkg.name === '@falsum/replay') {
+      for (const reqWasm of [
+        'wasm/tree-sitter-typescript.wasm',
+        'wasm/tree-sitter-tsx.wasm',
+        'wasm/LICENSE',
+      ]) {
+        assert.ok(paths.includes(reqWasm), `@falsum/replay tarball missing ${reqWasm}`);
+      }
+    }
     tarballs[pkg.name] = join(work, info.filename);
     console.log(`PACKED ${pkg.name}@${pkg.version}: ${info.files.length} files (${info.filename})`);
   }

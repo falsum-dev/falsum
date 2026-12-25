@@ -109,18 +109,29 @@ function resolveCommand(cwd: string, exe: string, args: string[]) {
 }
 
 // Strip monorepo task-runner line prefixes (`@scope/pkg:test: ` from turbo,
-// `packages/core test: ` from pnpm -r) without touching error/test prefixes.
-function stripMonorepoTaskPrefix(s: string): string {
-  const turbo = s.match(/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?:\s+(.+)$/);
+// `packages/core test: ` from pnpm -r) while preserving post-prefix indentation
+// so TAP/Node spec indentation checks keep working and `<file>:<line>:<col>:`
+// or ISO timestamps are never mangled.
+function stripMonorepoTaskPrefix(rawNoAnsi: string): string {
+  const leadTrimmed = rawNoAnsi.trimStart();
+  const turbo = leadTrimmed.match(
+    /^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+:[A-Za-z][A-Za-z0-9._-]*(?::[A-Za-z][A-Za-z0-9._-]*)?:\s(.*)$/,
+  );
   if (turbo) {
-    const head = s.slice(0, s.indexOf(':'));
-    if (!/^(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|FAIL|PASS|Tests?|Test)$/i.test(head)) {
-      return turbo[1]!.trim();
+    const head = leadTrimmed.slice(0, leadTrimmed.indexOf(':'));
+    if (
+      !/^(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|FAIL|PASS|Tests?|Test|http|https|file|node)$/i.test(
+        head,
+      )
+    ) {
+      return turbo[1]!;
     }
   }
-  const pnpmR = s.match(/^(?:(?:packages|apps|libs|modules|workspaces)\/[A-Za-z0-9._/-]+|\.)\s+[A-Za-z0-9._:-]+:\s+(.+)$/);
-  if (pnpmR) return pnpmR[1]!.trim();
-  return s;
+  const pnpmR = leadTrimmed.match(
+    /^(?:(?:packages|apps|libs|modules|workspaces)\/[A-Za-z0-9._/-]+|\.)\s+[A-Za-z][A-Za-z0-9._:-]*:\s(.*)$/,
+  );
+  if (pnpmR) return pnpmR[1]!;
+  return rawNoAnsi;
 }
 
 function cleanText(raw: string, maxLen: number): string {
@@ -397,10 +408,11 @@ class Report {
     const chosen: string[] = [];
     let len = 0;
     for (let i = source.length - 1; i >= 0; i -= 1) {
-      const line = source[i]!;
-      const add = chosen.length ? line.length + 1 : line.length;
+      const rawLine = source[i]!;
+      const clipped = rawLine.length > 300 ? rawLine.slice(0, 299) + '…' : rawLine;
+      const add = chosen.length ? clipped.length + 1 : clipped.length;
       if (chosen.length && len + add > 900) break;
-      chosen.push(line.length > 300 ? line.slice(0, 299) + '…' : line);
+      chosen.push(clipped);
       len += add;
       if (chosen.length >= 20) break;
     }
@@ -408,13 +420,14 @@ class Report {
   }
 
   line(raw: string, stream: 'stdout' | 'stderr' = 'stdout') {
-    const noAnsi = raw.replaceAll(/\x1b\[[0-9;]*m/g, '').replaceAll('\r', ' ');
-    const rawTrimmed = noAnsi.trim();
+    const rawNoAnsi = raw.replaceAll(/\x1b\[[0-9;]*m/g, '').replaceAll('\r', ' ');
+    const rawTrimmed = rawNoAnsi.trim();
     if (rawTrimmed) {
       this.tailLines.push(rawTrimmed);
       if (this.tailLines.length > 40) this.tailLines.shift();
     }
-    const s = this.sawTap || this.inSpecFailureSummary ? rawTrimmed : stripMonorepoTaskPrefix(rawTrimmed);
+    const noAnsi = stripMonorepoTaskPrefix(rawNoAnsi);
+    const s = noAnsi.trim();
 
     // Track structured TAP YAML diagnostic blocks (`not ok N` -> `  ---` ... `  ...`)
     // strictly on stdout after a real TAP header (`TAP version N`) and scoped by exact
@@ -627,33 +640,36 @@ class Report {
         ) {
           this.moduleResolutionFault = true;
         }
-        if (!this.specLocked && this.specHasEntryHeader) {
-          if (!this.specBlock.stackFile && /^at\s+/.test(s)) {
+        if (this.specHasEntryHeader) {
+          if (/^at\s+/.test(s)) {
             const loc = extractLocation(s, this.worktreeCwd);
             if (loc) {
-              this.specBlock.stackFile = loc.file;
-              if (loc.line !== undefined) this.specBlock.stackLine = loc.line;
               this.hasUserCodeTestFailure = true;
+              if (!this.specLocked && !this.specBlock.stackFile) {
+                this.specBlock.stackFile = loc.file;
+                if (loc.line !== undefined) this.specBlock.stackLine = loc.line;
+              }
             }
           }
           const mExp = s.match(/^expected:\s*(.+?),?$/);
-          if (mExp && this.specBlock.expected === undefined) {
-            this.specBlock.expected = unquoteYaml(mExp[1]!);
+          if (mExp) {
             this.hasAssertionFailure = true;
+            if (!this.specLocked && this.specBlock.expected === undefined) {
+              this.specBlock.expected = unquoteYaml(mExp[1]!);
+            }
           }
           const mAct = s.match(/^actual:\s*(.+?),?$/);
-          if (mAct && this.specBlock.actual === undefined) {
+          if (!this.specLocked && mAct && this.specBlock.actual === undefined) {
             this.specBlock.actual = unquoteYaml(mAct[1]!);
           }
           if (
-            !this.specBlock.message &&
             /^(?!Error\s+\[(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\])(?:[A-Z]\w*Error|Error)(?:\s+\[.*?\])?:/.test(
               s,
             )
           ) {
-            this.specBlock.message = s;
             this.failure ||= s.slice(0, 240);
             if (/^AssertionError\b/.test(s)) this.hasAssertionFailure = true;
+            if (!this.specLocked && !this.specBlock.message) this.specBlock.message = s;
           }
         }
       } else {
@@ -689,7 +705,6 @@ class Report {
     if (vitestFail) {
       if (this.inVitestFailure) {
         this.vitestLocked = true;
-        this.inVitestFailure = false;
         this.inVitestDiff = false;
       } else if (!this.vitestLocked && !this.detail) {
         this.inVitestFailure = true;
@@ -713,13 +728,15 @@ class Report {
       if (vitestAssertion) {
         this.hasAssertionFailure = true;
         this.failure ||= s.slice(0, 240);
-        this.detail.message ||= cleanText(vitestAssertion[1]!, 200);
-        const eq = vitestAssertion[1]!.match(
-          /^expected (.+?) to (?:deeply |strictly )?(?:equal|be) (.+?)(?:\s*\/\/.*)?$/,
-        );
-        if (eq && this.detail.expected === undefined && this.detail.actual === undefined) {
-          this.detail.actual = cleanText(eq[1]!, 80);
-          this.detail.expected = cleanText(eq[2]!, 80);
+        if (!this.vitestLocked) {
+          this.detail.message ||= cleanText(vitestAssertion[1]!, 200);
+          const eq = vitestAssertion[1]!.match(
+            /^expected (.+?) to (?:deeply |strictly )?(?:equal|be) (.+?)(?:\s*\/\/.*)?$/,
+          );
+          if (eq && this.detail.expected === undefined && this.detail.actual === undefined) {
+            this.detail.actual = cleanText(eq[1]!, 80);
+            this.detail.expected = cleanText(eq[2]!, 80);
+          }
         }
       } else {
         const vitestErr = s.match(/^((?:[A-Z]\w*Error|Error)):\s*(.+)$/);
@@ -728,25 +745,29 @@ class Report {
           !/^(?:Failed to resolve import|Cannot find module|Cannot find package)\b/.test(vitestErr[2]!)
         ) {
           this.failure ||= s.slice(0, 240);
-          this.detail.message ||= cleanText(s, 200);
+          if (!this.vitestLocked) this.detail.message ||= cleanText(s, 200);
         }
       }
-      if (/^- Expected\b/.test(s) || /^\+ Received\b/.test(s)) {
-        this.inVitestDiff = true;
-      } else if (this.inVitestDiff) {
-        if (s.startsWith('- ') && this.detail.expected === undefined) {
-          this.detail.expected = cleanText(s.slice(2), 80);
-        } else if (s.startsWith('+ ') && this.detail.actual === undefined) {
-          this.detail.actual = cleanText(s.slice(2), 80);
+      if (!this.vitestLocked) {
+        if (/^- Expected\b/.test(s) || /^\+ Received\b/.test(s)) {
+          this.inVitestDiff = true;
+        } else if (this.inVitestDiff) {
+          if (s.startsWith('- ') && this.detail.expected === undefined) {
+            this.detail.expected = cleanText(s.slice(2), 80);
+          } else if (s.startsWith('+ ') && this.detail.actual === undefined) {
+            this.detail.actual = cleanText(s.slice(2), 80);
+          }
         }
       }
       const vitestLoc = s.match(/^❯\s+(.+)$/);
-      if (vitestLoc && this.detail.line === undefined) {
+      if (vitestLoc) {
         const loc = extractLocation(vitestLoc[1]!, this.worktreeCwd);
         if (loc) {
-          this.detail.file = loc.file;
-          if (loc.line !== undefined) this.detail.line = loc.line;
           this.hasUserCodeTestFailure = true;
+          if (!this.vitestLocked && this.detail.line === undefined) {
+            this.detail.file = loc.file;
+            if (loc.line !== undefined) this.detail.line = loc.line;
+          }
         }
       }
       if (/^Test Files\s+/.test(s)) {

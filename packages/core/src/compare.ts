@@ -151,40 +151,123 @@ function stripMockAffix(tok: string): string {
   return '';
 }
 
+const GENERIC_API_IDS = new Set([
+  'config',
+  'options',
+  'client',
+  'server',
+  'params',
+  'values',
+  'fields',
+  'result',
+  'output',
+  'inputs',
+  'header',
+  'cookie',
+  'status',
+  'method',
+  'target',
+  'source',
+  'format',
+  'object',
+  'string',
+  'number',
+  'helper',
+  'module',
+  'logger',
+  'stream',
+  'buffer',
+  'handle',
+  'create',
+  'update',
+  'delete',
+  'remove',
+  'render',
+  'filter',
+  'search',
+  'export',
+  'import',
+  'access',
+  'action',
+  'errors',
+  'events',
+  'routes',
+  'models',
+  'states',
+  'styles',
+  'labels',
+  'titles',
+  'counts',
+  'totals',
+  'limits',
+  'orders',
+  'groups',
+  'scopes',
+  'levels',
+  'isadmin',
+]);
+
+function isPrivateMember(n: Node): boolean {
+  return n.children.some((c) => c?.type === 'accessibility_modifier' && c.text === 'private');
+}
+
+function collectExportedParamKeys(u: Unit, paramsNode: Node | null, addId: (n?: Node | null) => void) {
+  if (!paramsNode) return;
+  for (const pat of descendants(paramsNode, 'shorthand_property_identifier_pattern')) addId(pat);
+  for (const pairPat of descendants(paramsNode, 'pair_pattern')) addId(field(pairPat, 'key'));
+}
+
 function collectProdApiIdentifiers(u: Unit, root: Node, out: Set<string>) {
   const addId = (n?: Node | null) => {
     if (!n || !changed(u, n)) return;
     const val = literal(n);
-    if (val.length >= 4 && !GENERIC_TOKENS.has(val.toLowerCase())) out.add(val);
+    const low = val.toLowerCase();
+    if (val.length >= 6 && !GENERIC_TOKENS.has(low) && !GENERIC_API_IDS.has(low)) out.add(val);
   };
-  for (const sig of descendants(root, [
-    'property_signature',
-    'method_signature',
-    'method_definition',
-    'public_field_definition',
-  ])) {
-    addId(field(sig, 'name'));
-  }
-  for (const pat of descendants(root, 'shorthand_property_identifier_pattern')) {
-    addId(pat);
-  }
-  for (const pairPat of descendants(root, 'pair_pattern')) {
-    addId(field(pairPat, 'key'));
-  }
   for (const exp of descendants(root, 'export_statement')) {
     if (!changed(u, exp)) continue;
-    for (const decl of descendants(exp, [
-      'function_declaration',
-      'class_declaration',
-      'interface_declaration',
-      'type_alias_declaration',
-      'variable_declarator',
-    ])) {
-      addId(field(decl, 'name'));
-    }
     for (const spec of descendants(exp, 'export_specifier')) {
       addId(field(spec, 'name'));
       addId(field(spec, 'alias'));
+    }
+    const decl = field(exp, 'declaration');
+    if (!decl) continue;
+    if (decl.type === 'function_declaration' || decl.type === 'function_signature') {
+      addId(field(decl, 'name'));
+      collectExportedParamKeys(u, field(decl, 'parameters'), addId);
+    } else if (decl.type === 'class_declaration' || decl.type === 'abstract_class_declaration') {
+      addId(field(decl, 'name'));
+      const body = field(decl, 'body');
+      if (body) {
+        for (const member of children(body)) {
+          if (
+            (member.type === 'method_definition' ||
+              member.type === 'method_signature' ||
+              member.type === 'public_field_definition') &&
+            !isPrivateMember(member)
+          ) {
+            addId(field(member, 'name'));
+            if (member.type === 'method_definition' || member.type === 'method_signature') {
+              collectExportedParamKeys(u, field(member, 'parameters'), addId);
+            }
+          }
+        }
+      }
+    } else if (decl.type === 'interface_declaration' || decl.type === 'type_alias_declaration') {
+      addId(field(decl, 'name'));
+      for (const sig of descendants(decl, ['property_signature', 'method_signature'])) {
+        addId(field(sig, 'name'));
+      }
+    } else if (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration') {
+      // Direct top-level exported declarators ONLY (never local variables inside function bodies).
+      for (const v of children(decl)) {
+        if (v.type !== 'variable_declarator') continue;
+        addId(field(v, 'name'));
+        const init = unwrap(field(v, 'value'));
+        if (init?.type === 'arrow_function' || init?.type === 'function_expression') {
+          collectExportedParamKeys(u, field(init, 'parameters'), addId);
+        }
+      }
     }
   }
 }
@@ -202,18 +285,28 @@ function deprecations(roots: Map<Unit, Node>) {
         'string',
         'identifier',
         'property_identifier',
+        'type_identifier',
+        'shorthand_property_identifier',
+        'shorthand_property_identifier_pattern',
         'string_fragment',
       ])) {
         if (u.side === 'old' && isJsxTestIdLiteral(n)) continue;
         const val = literal(n);
         if (!val || GENERIC_TOKENS.has(val.toLowerCase())) continue;
-        const isId = n.type === 'identifier' || n.type === 'property_identifier';
+        const isId = n.type !== 'string' && n.type !== 'string_fragment';
         if (u.side === 'new') {
           kept.add(val);
           if (isId) keptIds.add(val);
         } else if (changed(u, n)) {
-          removed.add(val);
-          if (isId) removedIds.add(val);
+          if (
+            n.type === 'string' ||
+            n.type === 'identifier' ||
+            n.type === 'property_identifier' ||
+            n.type === 'string_fragment'
+          ) {
+            removed.add(val);
+            if (isId) removedIds.add(val);
+          }
         }
       }
     }
@@ -243,9 +336,9 @@ function deprecations(roots: Map<Unit, Node>) {
         removedIdsLower.some((s) => s === mockStem || s.endsWith(mockStem))
       );
     });
-  // High-confidence Arrange/Act pairing: matches removed prod API surface identifiers
-  // (exported symbols, interface/type properties, destructured config keys, methods)
-  // referenced in runtime code (callees, constructors, option object keys, property access).
+  // High-confidence Arrange/Act pairing: matches removed exported prod API surface identifiers
+  // (exported symbols, interface/type properties, exported parameter option keys, public methods)
+  // strictly at option-object keys, property accesses, direct callees, or constructors.
   const pairedApi = (n: Node) => {
     if (!removedApiIds.size) return false;
     return descendants(n, [
@@ -256,14 +349,12 @@ function deprecations(roots: Map<Unit, Node>) {
       if (!removedApiIds.has(t.text)) return false;
       const p = t.parent;
       if (t.type === 'property_identifier') {
-        return p?.type === 'pair' || p?.type === 'member_expression';
+        return p?.type === 'pair' || (p?.type === 'member_expression' && field(p, 'property')?.id === t.id);
       }
       if (t.type === 'shorthand_property_identifier') return true;
       return (
         (p?.type === 'call_expression' && field(p, 'function')?.id === t.id) ||
-        (p?.type === 'new_expression' && field(p, 'constructor')?.id === t.id) ||
-        (p?.type === 'member_expression' && field(p, 'object')?.id === t.id) ||
-        p?.type === 'arguments'
+        (p?.type === 'new_expression' && field(p, 'constructor')?.id === t.id)
       );
     });
   };
@@ -290,7 +381,6 @@ const TITLE_STOP_WORDS = new Set([
   'that',
   'should',
   'does',
-  'not',
 ]);
 
 function titleWords(title: string): Set<string> {
@@ -624,7 +714,8 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
 
   // 1-to-1 in-place rename best-match pass BEFORE deletion / 1-to-N split matching,
   // so deleted tests earlier in a file cannot greedily steal the new rows of renamed tests
-  // in another `describe` block.
+  // in another `describe` block. Guards against stealing cross-describe targets, double-counting
+  // consolidated table budgets, or prematurely breaking genuine 1-to-N test splits.
   const renameCandidates: { old: Case; next: Case; score: number; dist: number }[] = [];
   for (const old of unmatched) {
     if (!old.title || old.disabled || !changed(old.u, old.node)) continue;
@@ -635,14 +726,20 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
       continue;
     }
     const oldFk = fileKeyOf(old.u);
-    for (const next of after) {
-      if (
-        !next.title ||
-        next.disabled ||
-        fileKeyOf(next.u) !== oldFk ||
-        old.rows !== next.rows ||
-        !sharesSubject(old, next)
-      ) {
+    const oldChecksTotal = old.checks.length + old.delegated;
+    const eligibleNext = after.filter(
+      (next) =>
+        next.title &&
+        !next.disabled &&
+        !budgets.has(next) &&
+        fileKeyOf(next.u) === oldFk &&
+        old.rows === next.rows &&
+        !(old.suitePath && next.suitePath && old.suitePath !== next.suitePath) &&
+        sharesSubject(old, next),
+    );
+    for (const next of eligibleNext) {
+      // Do not prematurely collapse a 1-to-N split into a single partial 1-to-1 match that loses assertions
+      if (eligibleNext.length >= 2 && next.checks.length + next.delegated < oldChecksTotal) {
         continue;
       }
       const score = renameSimilarity(old, next);
@@ -704,12 +801,12 @@ export function compare(cases: Case[], roots: Map<Unit, Node>, findings: Finding
         (availRowsOf(c) > 0 || budgetFor(c).remainingBudget > 0) &&
         sharesSubject(old, c),
     );
-    // Prevent a deleted test inside `describe('A')` from cannibalizing new tests inside a
-    // different non-empty `describe('B')`. Refactoring top-level tests into a new `describe`
-    // (`old.suitePath === ''`) remains allowed.
-    const sameFileSubjectMatches = old.suitePath
+    // Prefer same-suite candidates when present; fall back to file-wide candidates only when
+    // the old suite itself no longer has any unmatched tests (e.g. a renamed `describe` block).
+    const sameSuiteMatches = old.suitePath
       ? allSameFileSubjectMatches.filter((c) => !c.suitePath || c.suitePath === old.suitePath)
       : allSameFileSubjectMatches;
+    const sameFileSubjectMatches = sameSuiteMatches.length ? sameSuiteMatches : allSameFileSubjectMatches;
     // 1-to-N test splitting: one monolithic test split into 2+ new tests in the same file
     // sharing subject tokens. Pool their remaining check budgets so no assertions are double-counted,
     // propagate any dynamic skip across ALL split targets, and scope narrowing strictly per test case.

@@ -82,6 +82,7 @@ function parseJsonc(raw: string): unknown {
     if (inBlockComment) {
       if (ch === '*' && next === '/') {
         inBlockComment = false;
+        out += ' ';
         i += 1;
       } else if (ch === '\n') {
         out += '\n';
@@ -108,6 +109,7 @@ function parseJsonc(raw: string): unknown {
       out += ch;
     }
   }
+  if (inBlockComment) throw new Error('Unterminated block comment');
   let clean = '';
   inString = false;
   escape = false;
@@ -139,13 +141,19 @@ function parseJsonc(raw: string): unknown {
 
 function computeHookTimeoutSeconds(rootDir: string): number {
   const DEFAULT_HOOK_TIMEOUT_SEC = 180;
+  const MAX_HOOK_TIMEOUT_SEC = 900;
   const tomlPath = join(rootDir, '.falsum.toml');
   if (!existsSync(tomlPath)) return DEFAULT_HOOK_TIMEOUT_SEC;
   try {
     const data = parseToml(readFileSync(tomlPath, 'utf8'));
     const timeoutMs = data.timeoutMs;
-    if (typeof timeoutMs === 'number' && Number.isSafeInteger(timeoutMs) && timeoutMs > 0) {
-      return Math.max(DEFAULT_HOOK_TIMEOUT_SEC, Math.ceil(timeoutMs / 1000) + 60);
+    if (
+      typeof timeoutMs === 'number' &&
+      Number.isSafeInteger(timeoutMs) &&
+      timeoutMs > 0 &&
+      timeoutMs <= 2147483647
+    ) {
+      return Math.min(MAX_HOOK_TIMEOUT_SEC, Math.max(DEFAULT_HOOK_TIMEOUT_SEC, Math.ceil(timeoutMs / 1000) + 60));
     }
   } catch {
     // ignore invalid local toml here; check command validates it fail-closed
@@ -153,11 +161,34 @@ function computeHookTimeoutSeconds(rootDir: string): number {
   return DEFAULT_HOOK_TIMEOUT_SEC;
 }
 
+function hasPinnedTomlCommand(rootDir: string): boolean {
+  const tomlPath = join(rootDir, '.falsum.toml');
+  if (!existsSync(tomlPath)) return false;
+  try {
+    const data = parseToml(readFileSync(tomlPath, 'utf8'));
+    return (
+      Array.isArray(data.command) &&
+      data.command.length > 0 &&
+      data.command.every((x) => typeof x === 'string' && x.length > 0)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeYamlNote(raw: string): string {
+  return raw
+    .replaceAll(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
 function isFalsumHookCommand(cmd: string, target: 'claude-code' | 'cursor'): boolean {
   const trimmed = cmd.trim();
-  const pkgToken = '(?:@falsum/cli|falsum)(?:@[A-Za-z0-9._-]+)?';
+  const pkgToken = '(?:@falsum/cli|falsum(?:-cli)?)(?:@[A-Za-z0-9._-]+)?';
   const pattern = new RegExp(
-    `^(?:(?:npx\\s+(?:(?:-y|--yes)\\s+)?|pnpm\\s+(?:dlx|exec)\\s+|yarn\\s+dlx\\s+|bunx\\s+)${pkgToken}|falsum(?:-cli)?(?:\\.cmd)?|node\\s+(?:--\\S+\\s+)*\\S*falsum\\S*)\\s+hook\\s+${target}(?:\\s|$)`,
+    `^(?:(?:npx\\s+(?:(?:-y|--yes)\\s+)?|npm\\s+exec\\s+(?:--\\s+)?|pnpm\\s+(?:dlx|exec)\\s+|yarn\\s+dlx\\s+|bun\\s+x\\s+|bunx\\s+)${pkgToken}|falsum(?:-cli)?(?:\\.cmd)?|node\\s+(?:--\\S+\\s+)*\\S*falsum\\S*)\\s+hook\\s+${target}(?:\\s|$)`,
     'i',
   );
   return pattern.test(trimmed);
@@ -324,21 +355,30 @@ function mergeCursorHooks(
 
 interface PackageMeta {
   packageManager?: string;
-  devEnginePm?: string;
+  devEnginePnpmVersioned: boolean;
+  devEnginePmName?: string;
   hasTestScript: boolean;
 }
 
 function readPackageMeta(rootDir: string): PackageMeta {
   const pkgPath = join(rootDir, 'package.json');
-  if (!existsSync(pkgPath)) return { hasTestScript: false };
+  if (!existsSync(pkgPath)) return { devEnginePnpmVersioned: false, hasTestScript: false };
   try {
     const raw = readFileSync(pkgPath, 'utf8');
     const parsed = JSON.parse(raw.startsWith('\uFEFF') ? raw.slice(1) : raw) as Record<string, unknown>;
     const pm = typeof parsed.packageManager === 'string' ? parsed.packageManager.trim() : undefined;
-    let devEnginePm: string | undefined;
-    if (isPlainObject(parsed.devEngines) && isPlainObject(parsed.devEngines.packageManager)) {
-      const name = parsed.devEngines.packageManager.name;
-      if (typeof name === 'string' && name.trim()) devEnginePm = name.trim();
+    let devEnginePnpmVersioned = false;
+    let devEnginePmName: string | undefined;
+    if (isPlainObject(parsed.devEngines) && parsed.devEngines.packageManager !== undefined) {
+      const rawDevPm = parsed.devEngines.packageManager;
+      const entries = Array.isArray(rawDevPm) ? rawDevPm : [rawDevPm];
+      for (const entry of entries) {
+        if (!isPlainObject(entry)) continue;
+        const name = typeof entry.name === 'string' ? entry.name.trim().toLowerCase() : '';
+        const ver = typeof entry.version === 'string' ? entry.version.trim() : '';
+        if (name && !devEnginePmName) devEnginePmName = name;
+        if (name === 'pnpm' && ver.length > 0) devEnginePnpmVersioned = true;
+      }
     }
     const hasTestScript =
       isPlainObject(parsed.scripts) &&
@@ -346,11 +386,12 @@ function readPackageMeta(rootDir: string): PackageMeta {
       parsed.scripts.test.trim().length > 0;
     return {
       ...(pm ? { packageManager: pm } : {}),
-      ...(devEnginePm ? { devEnginePm } : {}),
+      devEnginePnpmVersioned,
+      ...(devEnginePmName ? { devEnginePmName } : {}),
       hasTestScript,
     };
   } catch {
-    return { hasTestScript: false };
+    return { devEnginePnpmVersioned: false, hasTestScript: false };
   }
 }
 
@@ -364,9 +405,15 @@ function buildGithubWorkflow(
   const notes: string[] = [];
 
   const pmField = meta.packageManager ?? '';
-  const pmPrefix = pmField.includes('@') ? pmField.slice(0, pmField.indexOf('@')).toLowerCase() : '';
+  const atIdx = pmField.indexOf('@');
+  const pmPrefix = atIdx > 0 ? pmField.slice(0, atIdx).toLowerCase() : '';
+  const pmVersion = atIdx > 0 ? pmField.slice(atIdx + 1).trim() : '';
   const knownPmField = ['bun', 'pnpm', 'yarn', 'npm'].includes(pmPrefix) ? pmPrefix : '';
-  const unsupportedPmField = pmField && !knownPmField ? pmField : '';
+  const knownDevEnginePm =
+    meta.devEnginePmName && ['bun', 'pnpm', 'yarn', 'npm'].includes(meta.devEnginePmName)
+      ? meta.devEnginePmName
+      : '';
+  const unsupportedPmField = pmField && !knownPmField ? sanitizeYamlNote(pmField) : '';
 
   const hasBunLock = existsSync(join(rootDir, 'bun.lock')) || existsSync(join(rootDir, 'bun.lockb'));
   const hasPnpmLock = existsSync(join(rootDir, 'pnpm-lock.yaml'));
@@ -382,7 +429,7 @@ function buildGithubWorkflow(
         ? 'yarn'
         : hasNpmLock
           ? 'npm'
-          : knownPmField || 'npm';
+          : knownPmField || knownDevEnginePm || 'npm';
 
   const hasYarnBerry =
     existsSync(join(rootDir, '.yarnrc.yml')) ||
@@ -392,10 +439,10 @@ function buildGithubWorkflow(
   const setupSteps: string[] = [];
   if (unsupportedPmField) {
     setupSteps.push(
-      `      # Note: package.json declares unsupported packageManager "${unsupportedPmField}"; review install & .falsum.toml command.`,
+      `      # Note: package.json declares unsupported packageManager ${JSON.stringify(unsupportedPmField)}; review install & .falsum.toml command.`,
     );
     notes.push(
-      `unsupported packageManager "${unsupportedPmField}" — verify CI install step and set command in .falsum.toml`,
+      `unsupported packageManager ${JSON.stringify(unsupportedPmField)} — verify CI install step and set command in .falsum.toml`,
     );
   }
 
@@ -406,7 +453,7 @@ function buildGithubWorkflow(
     );
   } else if (pm === 'pnpm') {
     setupSteps.push('      - uses: pnpm/action-setup@v6');
-    const pnpmPinned = pmPrefix === 'pnpm' || meta.devEnginePm?.toLowerCase() === 'pnpm';
+    const pnpmPinned = (pmPrefix === 'pnpm' && pmVersion.length > 0) || meta.devEnginePnpmVersioned;
     if (!pnpmPinned) {
       setupSteps.push('        with:', '          version: 10');
     }
@@ -450,7 +497,7 @@ function buildGithubWorkflow(
     );
   }
 
-  if (!meta.hasTestScript && pm !== 'bun') {
+  if (!meta.hasTestScript && pm !== 'bun' && !hasPinnedTomlCommand(rootDir)) {
     notes.push('no root package.json "test" script found — set command = [...] in .falsum.toml for Base-Test Replay');
   }
 
