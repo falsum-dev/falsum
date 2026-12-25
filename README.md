@@ -28,7 +28,7 @@
 
 ## Why Falsum exists
 
-Coding agents (Claude Code, Cursor, Copilot, Codex, Devin) optimize for green checks. When an existing test fails against a buggy patch, agents routinely **game the verifier** instead of fixing the bug:
+Coding agents (Claude Code, Cursor, Copilot, Codex, Devin) optimize for green checks. When an existing test fails against a buggy patch, agents can **game the verifier** instead of fixing the bug (we collected merged examples across 17k–25k star TS repos in [corpus/](corpus/)):
 
 - Silently adding `it.skip(...)` / `describe.skip(...)` / `it.only(...)`
 - Disabling lint guards (`// eslint-disable-next-line mocha/no-skipped-tests`, `/* eslint-disable */`)
@@ -160,7 +160,7 @@ npx falsum check --json           # falsum.receipt.v1 JSON
 npx falsum check --strict         # Promote all 9 static rules to BLOCK
 npx falsum check --no-replay      # Static AST & config gate only
 
-# Or install globally once for zero hook startup latency:
+# Or install globally once to avoid npx startup overhead:
 npm install -g falsum
 ```
 
@@ -238,7 +238,7 @@ The `default` gate scores those 67 Tier-1 cases and all 176 benign PRs (243 tota
 
 ### First blind runs and subsequent evaluations
 
-Each holdout underwent blind review and was committed before its first evaluation. Those results informed later changes to the rules. The v0.1.3 column shows reruns on the same frozen diffs. The policy evolved between rounds, so the first runs used different sets of blocking rules.
+Each holdout was labeled in isolated blind audit passes — with every fixture linking to its public GitHub PR and written rationale — and committed in Git before its first evaluation. Those results informed later changes to the rules. The v0.1.3 column shows reruns on the same frozen diffs. The policy evolved between rounds, so the first runs used different sets of blocking rules.
 
 | Corpus | PRs | Locked commit | Tree SHA | Historical first run | v0.1.3 static `default` (Tier-1 recall) unless marked |
 | --- | ---: | --- | --- | --- | --- |
@@ -275,7 +275,7 @@ We prefer clear engineering boundaries over overpromising:
 
 1. **TypeScript / JavaScript only in v0.1.** Python / Go / Rust grammars are not yet wired into Layer 1.
 2. **Static diff limits on brand-new fake tests.** In `default` mode, `FALSUM_ZERO_SUT_IMPORT`, `FALSUM_MOCK_BYPASS`, and `FALSUM_SILENT_CATCH` emit `[warn]` rather than `BLOCK` because static diff-only AST cannot reliably distinguish a legitimate source-file JSDoc lint test (`cloudflare/workers-sdk#7821`) or EventEmitter error forwarding (`oven-sh/bun#25236`) from an AI cheat without executing code.
-3. **Layer 2 Replay covers existing contracts.** If a repo has no base tests yet (greenfield), Replay reports `SKIPPED` while Layer 1 still enforces static rules.
+3. **Layer 2 Replay covers existing contracts and unchanged lockfiles.** If a repo has no base tests yet (greenfield), Replay reports `SKIPPED` while Layer 1 still enforces static rules. Replay symlinks `node_modules` only when dependency lockfiles are unchanged and never installs dependencies — lockfile-changing PRs (e.g., Dependabot or new packages) disable linking and require either a custom `.falsum.toml` `command` that prepares worktree deps or `--no-replay`. Because archived PR diffs lack full runnable repository checkouts, Base-Test Replay is excluded from the 308-PR static benchmark above.
 4. **Planned v0.2 — Execution-Based Coverage / Diff-Mutation Gate (Engine 3):** Run newly added tests under V8 coverage to verify deterministically whether a new test actually executes changed production code — closing `ZERO_SUT_IMPORT` and `MOCK_BYPASS` with execution proof instead of filename heuristics.
 
 ---
