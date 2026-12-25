@@ -61,7 +61,7 @@ profile = "default" # "default" | "strict"
 block = []          # optional list of extra RuleIds to promote to "block"
 ignore = []
 replay = true
-command = ["npm", "test"]
+# command = ["npm", "test"] # Auto-detected from merge-base lockfile (bun/pnpm/yarn/npm) if omitted
 timeoutMs = 120000
 ```
 
@@ -115,7 +115,7 @@ merge this entry into `.claude/settings.json`.
       "hooks": [{
         "type": "command",
         "command": "falsum hook claude-code --base origin/main",
-        "timeout": 120
+        "timeout": 180
       }]
     }]
   }
@@ -135,7 +135,7 @@ into `.cursor/hooks.json`.
   "hooks": {
     "stop": [{
       "command": "falsum hook cursor --base origin/main",
-      "timeout": 120,
+      "timeout": 180,
       "failClosed": true
     }]
   }

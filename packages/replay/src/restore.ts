@@ -200,9 +200,20 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+function isNodeModulesEntry(key: string): boolean {
+  return key.startsWith('node_modules/') || key.includes('/node_modules/');
+}
+
+function nodeModulesPackageName(key: string): string {
+  const marker = 'node_modules/';
+  const idx = key.lastIndexOf(marker);
+  return idx >= 0 ? key.slice(idx + marker.length) : '';
+}
+
 function normalizeWorkspaceMeta(
   entry: Record<string, unknown>,
   internalLinkNames: ReadonlySet<string>,
+  removedExternalNames?: ReadonlySet<string>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(entry).sort(codeUnitCompare)) {
@@ -217,11 +228,12 @@ function normalizeWorkspaceMeta(
     ) {
       const deps: Record<string, unknown> = {};
       for (const depName of Object.keys(val).sort(codeUnitCompare)) {
-        // Internal workspace link pins (e.g. `"@falsum/core": "0.1.2"`) may bump alongside version;
-        // every external dependency name and range must remain byte-for-byte identical.
+        if (removedExternalNames?.has(depName)) continue;
+        // Internal workspace link pins (e.g. `"@falsum/core": "0.1.3"`) may bump alongside version;
+        // every remaining external dependency name and range must remain byte-for-byte identical.
         deps[depName] = internalLinkNames.has(depName) ? '<workspace-link>' : val[depName];
       }
-      out[key] = deps;
+      if (Object.keys(deps).length > 0) out[key] = deps;
     } else {
       out[key] = val;
     }
@@ -229,7 +241,11 @@ function normalizeWorkspaceMeta(
   return out;
 }
 
-function isPureNpmWorkspaceVersionBump(
+// Allow reusing HEAD node_modules ONLY when package-lock.json is a strictly trusted subset
+// of merge-base: zero added external packages, zero modified external package entries, zero
+// version fallback to another hoisted copy of a removed package, and workspace metadata differs
+// only in version/engines, internal workspace-link pins, or removal of completely deleted packages.
+function isTrustedNpmLockfileSubset(
   dir: string,
   ancestor: string,
   tip: string,
@@ -264,21 +280,40 @@ function isPureNpmWorkspaceVersionBump(
     const oldPkgs = oldDoc.packages;
     const newPkgs = newDoc.packages;
 
-    // 2. Exact same set of keys in `packages` (no added/removed workspace or node_modules entries)
     const oldKeys = Object.keys(oldPkgs).sort(codeUnitCompare);
     const newKeys = Object.keys(newPkgs).sort(codeUnitCompare);
-    if (oldKeys.length !== newKeys.length) return false;
+    const oldKeySet = new Set(oldKeys);
+    const newKeySet = new Set(newKeys);
 
+    // 2. No added packages or workspaces: newKeys must be a subset of oldKeys.
+    for (const k of newKeys) {
+      if (!oldKeySet.has(k)) return false;
+    }
+
+    // 3. Removed keys may only be non-link external node_modules packages.
+    const removedPkgNames = new Set<string>();
+    for (const k of oldKeys) {
+      if (newKeySet.has(k)) continue;
+      if (!isNodeModulesEntry(k)) return false;
+      const ov = oldPkgs[k];
+      if (!isPlainRecord(ov) || ov.link === true) return false;
+      const pkgName = nodeModulesPackageName(k);
+      if (!pkgName) return false;
+      removedPkgNames.add(pkgName);
+    }
+
+    // 4. Every remaining node_modules entry must be byte-for-byte identical and must not share
+    //    a package name with a removed nested copy (prevents fallback to a different hoisted version).
     const internalLinks = new Set<string>();
     let externalCount = 0;
-    for (let i = 0; i < oldKeys.length; i += 1) {
-      const k = oldKeys[i]!;
-      if (k !== newKeys[i]) return false;
+    for (const k of newKeys) {
       const ov = oldPkgs[k];
       const nv = newPkgs[k];
       if (!isPlainRecord(ov) || !isPlainRecord(nv)) return false;
-      if (k.startsWith('node_modules/') || k.includes('/node_modules/')) {
+      if (isNodeModulesEntry(k)) {
         if (JSON.stringify(ov) !== JSON.stringify(nv)) return false;
+        const pkgName = nodeModulesPackageName(k);
+        if (removedPkgNames.has(pkgName)) return false;
         if (ov.link === true && k.startsWith('node_modules/')) {
           internalLinks.add(k.slice('node_modules/'.length));
         } else {
@@ -288,11 +323,15 @@ function isPureNpmWorkspaceVersionBump(
     }
     if (externalCount === 0) return false;
 
-    // 3. Every non-node_modules workspace entry (`""`, `"packages/*"`, ...) may differ ONLY in
-    //    `version`, `engines`, or internal workspace-link dependency pins.
-    for (const k of oldKeys) {
-      if (k.startsWith('node_modules/') || k.includes('/node_modules/')) continue;
-      const oldNorm = normalizeWorkspaceMeta(oldPkgs[k] as Record<string, unknown>, internalLinks);
+    // 5. Every workspace entry (`""`, `"packages/*"`, ...) may differ ONLY in `version`,
+    //    `engines`, internal workspace-link pins, or deletion of completely removed packages.
+    for (const k of newKeys) {
+      if (isNodeModulesEntry(k)) continue;
+      const oldNorm = normalizeWorkspaceMeta(
+        oldPkgs[k] as Record<string, unknown>,
+        internalLinks,
+        removedPkgNames,
+      );
       const newNorm = normalizeWorkspaceMeta(newPkgs[k] as Record<string, unknown>, internalLinks);
       if (JSON.stringify(oldNorm) !== JSON.stringify(newNorm)) return false;
     }
@@ -358,7 +397,7 @@ export async function restore(
   const changedLockfile = touched.find(
     (p) =>
       lockfiles.has(basename(p).toLowerCase()) &&
-      !isPureNpmWorkspaceVersionBump(dir, ancestor, tip, p),
+      !isTrustedNpmLockfileSubset(dir, ancestor, tip, p),
   );
   if (changedLockfile) return { lockfileChanged: changedLockfile, mountedCount: 0 };
   const root = realpathSync(dependencyRoot);

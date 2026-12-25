@@ -37,7 +37,7 @@ Run `npx falsum init --claude --cursor` (or install globally via `npm install -g
 ## GitHub Action
 
 ```yaml
-- uses: falsum-dev/falsum@v0.1.2
+- uses: falsum-dev/falsum@v0.1.3
 ```
 
 ## Exit Codes

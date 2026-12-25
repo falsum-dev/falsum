@@ -1,6 +1,6 @@
 {
   "name": "@falsum/cli",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "CLI and coding-agent hooks for Falsum deterministic test-integrity verification",
   "homepage": "https://falsum.dev",
   "repository": {
@@ -54,8 +54,8 @@
     "node": ">=22.12.0"
   },
   "dependencies": {
-    "@falsum/core": "0.1.2",
-    "@falsum/replay": "0.1.2",
+    "@falsum/core": "0.1.3",
+    "@falsum/replay": "0.1.3",
     "smol-toml": "^1.9.1"
   }
 }

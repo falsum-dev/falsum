@@ -771,4 +771,71 @@ test('Shadow Audit v0.1.3 Replay: scoped localHelpers, merge-base PM detection, 
   });
   const shadowDrift = await replay({ ...shadowRepo, command: node });
   assert.equal(shadowDrift.verdict, 'CONTRACT_DRIFT', shadowDrift.reason);
+
+  // Lockfile subset hardening: pure removal of an unused package preserves trusted node_modules mount,
+  // while removing a nested copy when another version of the same package remains hoisted fails closed.
+  const pruneLockRepo = canary(t, {
+    '.gitignore': 'node_modules/\n',
+    'dep.test.js':
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import x from 'dep-check'; test('dep', () => assert.equal(x, 403));",
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      packages: {
+        '': {
+          name: 'demo',
+          version: '1.0.0',
+          dependencies: { 'dep-check': '1.0.0', 'unused-pkg': '1.0.0' },
+        },
+        'node_modules/dep-check': { version: '1.0.0' },
+        'node_modules/unused-pkg': { version: '1.0.0' },
+      },
+    }),
+  });
+  install(pruneLockRepo.cwd, 'dep-check', 'export default 403;');
+  pruneLockRepo.commit({
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.1',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', version: '1.0.1', dependencies: { 'dep-check': '1.0.0' } },
+        'node_modules/dep-check': { version: '1.0.0' },
+      },
+    }),
+  });
+  const prunePass = await replay({ ...pruneLockRepo, command: node });
+  assert.equal(prunePass.verdict, 'PASS', prunePass.reason);
+
+  const hoistFallbackRepo = canary(t, {
+    '.gitignore': 'node_modules/\n',
+    'dep.test.js':
+      "import test from 'node:test'; import assert from 'node:assert/strict'; import x from 'dep-check'; test('dep', () => assert.equal(x, 403));",
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', version: '1.0.0', dependencies: { 'dep-check': '2.0.0' } },
+        'node_modules/dep-check': { version: '2.0.0' },
+        'packages/a/node_modules/dep-check': { version: '1.0.0' },
+      },
+    }),
+  });
+  install(hoistFallbackRepo.cwd, 'dep-check', 'export default 403;');
+  hoistFallbackRepo.commit({
+    'package-lock.json': JSON.stringify({
+      name: 'demo',
+      version: '1.0.1',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'demo', version: '1.0.1', dependencies: { 'dep-check': '2.0.0' } },
+        'node_modules/dep-check': { version: '2.0.0' },
+      },
+    }),
+  });
+  const hoistBlocked = await replay({ ...hoistFallbackRepo, command: node });
+  assert.equal(hoistBlocked.verdict, 'INFRA_ERROR', hoistBlocked.reason);
+  assert.match(hoistBlocked.reason, /lockfile "package-lock\.json" changed in PR/);
 });

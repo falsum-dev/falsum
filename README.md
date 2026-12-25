@@ -81,7 +81,7 @@ jobs:
           cache: 'npm'
       - run: npm ci
 
-      - uses: falsum-dev/falsum@v0.1.2
+      - uses: falsum-dev/falsum@v0.1.3
 ```
 
 On `pull_request` events, the Action automatically resolves `origin/${{ github.base_ref }}`, reuses your runner's Node `>=22.18` without clobbering `PATH`, emits inline `::error`/`::warning` PR diff annotations, and writes a Markdown Job Summary.
@@ -111,7 +111,7 @@ Or merge manually:
           {
             "type": "command",
             "command": "npx -y falsum hook claude-code",
-            "timeout": 120
+            "timeout": 180
           }
         ]
       }
@@ -129,7 +129,7 @@ Or merge manually:
     "stop": [
       {
         "command": "npx -y falsum hook cursor",
-        "timeout": 120,
+        "timeout": 180,
         "failClosed": true
       }
     ]
@@ -163,7 +163,7 @@ When a PR intentionally changes an API contract (`403` → `401`) and updates te
 - **GitHub Actions maintainer-label override:** only repository collaborators with Triage+ permissions can apply PR labels:
 
 ```yaml
-      - uses: falsum-dev/falsum@v0.1.2
+      - uses: falsum-dev/falsum@v0.1.3
         env:
           FALSUM_ALLOW_CONTRACT_DRIFT: ${{ contains(github.event.pull_request.labels.*.name, 'allow-contract-drift') && '1' || '0' }}
 ```
@@ -185,7 +185,7 @@ profile = "default" # "default" | "strict"
 block = []          # Optional: promote advisory rules to blocking (e.g. ["FALSUM_ZERO_SUT_IMPORT"])
 ignore = []         # Repository-relative globs applied to static analysis only (policy files stay visible)
 replay = true       # Enable Layer 2 Base-Test Replay
-command = ["npm", "test"]
+# command = ["npm", "test"] # Auto-detected from merge-base lockfile (bun/pnpm/yarn/npm) if omitted
 timeoutMs = 120000
 ```
 

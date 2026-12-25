@@ -223,7 +223,9 @@ export async function replay(options: ReplayOptions): Promise<Result> {
           outcome = {
             ...outcome,
             reason: `${outcome.reason} (note: ${lockNote})`,
-            hint: outcome.hint ?? `Re-install dependencies or verify in CI where ${restoreInfo.lockfileChanged} is installed cleanly.`,
+            hint:
+              outcome.hint ??
+              `Lockfile "${restoreInfo.lockfileChanged}" added or updated dependencies in this PR, so HEAD node_modules were not mounted for isolation. Use --no-replay for pure dependency-bump PRs or configure a custom replay command that installs merge-base dependencies.`,
           };
         } else if (!options.command?.length && /\bENOENT\b/.test(outcome.reason)) {
           outcome = {
