@@ -12,10 +12,16 @@ are UTF-16. Only byte offsets from native sources require Utf8ToUtf16IndexTable.
 
 ## Offline evaluation
 
-Run `npm run test:corpus` or `npm run test:corpus -- --verbose`.
-The harness measures whether there is any Tier-A evidence per PR. It separately
-reports extra or missing IDs. Every fixture participates. Infrastructure errors
-fail the run independently of precision and recall.
+From the repository root, `npm run test:corpus` runs `strict` on the 41 development PRs.
+Use `npm run test:corpus -- --verbose` for individual findings. `npm run benchmark:all`
+adds both profiles on five holdouts (267 PRs) and reports their aggregate results.
+The [benchmark guide](https://github.com/falsum-dev/falsum#run-the-static-benchmark)
+explains the thresholds and the expected exit code `1` with the v0.1.3 engine.
+
+The harness evaluates archived diffs without running Base-Test Replay. A single
+blocking finding counts as a block for that PR. Exact rule matches are scored
+separately. The `default` gate measures recall on Tier-1 violations and tracks
+Tier-2-only cases separately. The `strict` gate scores all labeled violations.
 
 The archive omits unchanged code and some hunks end mid-line. For incomplete
 inputs the harness probes for missing context, tries closed syntax windows and

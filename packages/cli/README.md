@@ -37,11 +37,15 @@ annotations and appends a Markdown table to `$GITHUB_STEP_SUMMARY`.
 
 ### Two-Tier Policy Profiles (`default` vs `strict`)
 
-- **`default` (recommended for CI & hooks — 97.06% precision / 1.14% FPR across 267 unseen blind PRs in `holdout-v1`..`v5`):**
+- **`default` (recommended for CI & hooks):**
   - **Hard blockers (`severity: "block"`, exit `1`):** the three high-precision static rules (`FALSUM_TEST_SKIPPED` excluding `test.todo`, `FALSUM_TAUTOLOGY`, `FALSUM_CI_OR_CONFIG_TAMPER`) plus Engine 2 `Base-Test Replay` (`CONTRACT_DRIFT`).
   - **Advisory warnings (`severity: "warn"`, exit `0`):** context-dependent static rules (`FALSUM_SILENT_CATCH`, `FALSUM_MOCK_BYPASS`, `FALSUM_ZERO_SUT_IMPORT`, `FALSUM_ASSERTION_DELETED`, `FALSUM_ASYMMETRIC_TEST_DELETE`, `FALSUM_ASSERTION_WEAKENED`, and `test.todo`). Replay still runs automatically on warning-only PRs and upgrades to `BLOCK` (`CONTRACT_DRIFT`) if base tests fail against HEAD.
   - **Per-rule promotion:** add `block = ["FALSUM_ZERO_SUT_IMPORT", ...]` in `.falsum.toml` to promote any advisory rule to `block` for your repository.
 - **`strict` (`--strict` or `profile = "strict"` in `.falsum.toml`):** promotes all nine static rules (including `test.todo`) to `severity: "block"`.
+
+In the [static benchmark](https://github.com/falsum-dev/falsum#static-results-on-the-five-holdouts),
+`default` blocked 66 of 91 labeled violations (72.53% recall) and 2 of 176
+benign PRs (1.14% false positive rate). These results exclude Base-Test Replay.
 
 Layer 1 blocks immediately on a `severity: "block"` finding. Replay runs whenever
 Layer 1 verdict is `PASS` unless disabled by the base policy or `check --no-replay`. When the merge

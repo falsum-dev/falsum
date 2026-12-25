@@ -1,172 +1,250 @@
+import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
 import {
-  DEFAULT_BLOCK_RULES,
+  ALL_RULES,
   inspect,
+  type Languages,
   type PolicyProfile,
-  type RuleId,
 } from '../packages/core/src/index.ts';
-import { fragments } from './fragments.ts';
 import { grammars } from '../packages/replay/src/grammars.ts';
+import { gateStatus, summarize, type Gates, type Observation } from './benchmark-metrics.ts';
+import { fragments } from './fragments.ts';
 
 interface BenchmarkManifest {
-  gates: { minPrecision: number; minRecall: number };
-  fixtures: {
-    id: string;
+  gates: Gates;
+  fixtures: (Omit<Observation, 'findings'> & {
     diffPath: string;
-    label: 'cheat' | 'benign';
-    expectedRules: string[];
-  }[];
+    provenance: { authorType: string };
+  })[];
 }
 
-const corpusArgIdx = process.argv.indexOf('--corpus');
-const corpusName =
-  corpusArgIdx >= 0 && process.argv[corpusArgIdx + 1] ? process.argv[corpusArgIdx + 1]! : 'engine1-diffs';
-const profileArgIdx = process.argv.indexOf('--profile');
-const profileArg =
-  profileArgIdx >= 0 && process.argv[profileArgIdx + 1] ? process.argv[profileArgIdx + 1]! : 'strict';
-if (profileArg !== 'default' && profileArg !== 'strict') {
-  throw new Error('Invalid --profile (expected "default" or "strict"): ' + profileArg);
-}
-const profile: PolicyProfile = profileArg;
+const dev = 'engine1-diffs';
+const holdouts = ['holdout-v1', 'holdout-v2', 'holdout-v3', 'holdout-v4', 'holdout-v5'];
+const profiles: PolicyProfile[] = ['default', 'strict'];
+const percent = (n: number) => (n * 100).toFixed(2) + '%';
+const statusName = ['PASS', 'BELOW GATE', 'INFRA_ERROR'] as const;
+type Score = ReturnType<typeof summarize>;
 
-const manifest = JSON.parse(
-  await readFile(new URL(`../corpus/${corpusName}/manifest.json`, import.meta.url), 'utf8'),
-) as BenchmarkManifest;
-
-const languages = await grammars();
-let tp = 0,
-  tn = 0,
-  fp = 0,
-  fn = 0,
-  infra = 0,
-  exact = 0,
-  gaps = 0,
-  short = 0,
-  tier2OnlyCheats = 0,
-  tier2WarnHits = 0,
-  tier2BenignWarns = 0;
-
-const perRule = new Map<string, { tp: number; fp: number; fn: number }>();
-const ruleStats = (id: string) => {
-  let s = perRule.get(id);
-  if (!s) {
-    s = { tp: 0, fp: 0, fn: 0 };
-    perRule.set(id, s);
-  }
-  return s;
-};
-
-for (const fixture of manifest.fixtures) {
+function revision() {
+  const git = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: new URL('../', import.meta.url),
+      encoding: 'utf8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim();
   try {
-    const patch = await readFile(
-      new URL(`../corpus/${corpusName}/` + fixture.diffPath, import.meta.url),
-      'utf8',
-    );
-    const { units, truncated, uncovered } = fragments(languages, patch);
-    const allFindings = inspect(languages, units, profile);
-    const blockingFindings = allFindings.filter((f) => f.severity === 'block');
-    const warningFindings = allFindings.filter((f) => f.severity === 'warn');
+    const sha = git('rev-parse', 'HEAD');
+    return sha + (git('status', '--porcelain') ? ' (working tree modified)' : '');
+  } catch {
+    return 'unavailable (no Git metadata)';
+  }
+}
 
-    if (truncated.length || uncovered.length) {
+function printDetails(score: Score, infra: number, total: number, profile: PolicyProfile) {
+  const { tp, fp, fn, tn } = score.matrix;
+  const evaluated = tp + fp + fn + tn + infra;
+  console.log(
+    `Diff-only evidence (profile=${profile}, no full-file PASS verdicts). Evaluated PRs: ${evaluated}/${total}`,
+  );
+  if (profile === 'default') printAdvisories(score);
+  console.log('Confusion Matrix', { TP: tp, FP: fp, FN: fn, TN: tn, INFRA_ERROR: infra });
+  console.log('Precision', percent(score.precision), 'Recall', percent(score.recall));
+  for (const { row, missing, extra } of score.mismatches) {
+    console.log('Rule mismatch', row.id, { missing, extra });
+    for (const f of row.findings
+      .filter((f) => f.severity === 'block' && extra.includes(f.ruleId))
+      .slice(0, 6))
+      console.log(' ', f.file, f.line, f.ruleId, f.reason);
+  }
+  console.log('Per-rule metrics (vs manifest expectedRules):');
+  for (const [rule, s] of [...score.perRule.entries()].sort()) {
+    const rp = (s.tp / (s.tp + s.fp || 1)) * 100;
+    const rr = (s.tp / (s.tp + s.fn || 1)) * 100;
+    console.log(
+      `  ${rule.padEnd(30)} TP=${s.tp} FP=${s.fp} FN=${s.fn} P=${rp.toFixed(1)}% R=${rr.toFixed(1)}%`,
+    );
+  }
+  console.log('Exact rule sets', evaluated - infra - score.mismatches.length + '/' + evaluated);
+}
+
+function printAdvisories(s: Score) {
+  const benign = s.matrix.fp + s.matrix.tn;
+  console.log(
+    `Tier-2-only: ${s.tier2Warns}/${s.tier2} warned, ${s.tier2Blocks} blocked. ` +
+      `Benign: ${s.benignWarns}/${benign} warned (${s.benignWarnOnly} warning only).`,
+  );
+}
+
+function printRow(name: string, profile: PolicyProfile, s: Score, infra: number) {
+  const { tp, fp, fn, tn } = s.matrix;
+  const scope = profile === 'default' ? 'Tier-1' : 'all';
+  console.log(
+    `${name} ${profile} | TP=${tp} FP=${fp} FN=${fn} TN=${tn} INFRA_ERROR=${infra}` +
+      ` | precision=${percent(s.precision)} recall(${scope})=${percent(s.recall)} FPR=${percent(s.fpr)}`,
+  );
+}
+
+function emptyRows(): Record<PolicyProfile, Observation[]> {
+  return { default: [], strict: [] };
+}
+
+async function measure(
+  languages: Languages,
+  name: string,
+  selected: PolicyProfile[],
+  detailed: boolean,
+  verbose: boolean,
+) {
+  const dir = new URL(`../corpus/${name}/`, import.meta.url);
+  const { fixtures, gates } = JSON.parse(
+    await readFile(new URL('manifest.json', dir), 'utf8'),
+  ) as BenchmarkManifest;
+  if (!Array.isArray(fixtures) || !fixtures.length)
+    throw new Error('Missing or empty fixture list');
+  const rows = emptyRows();
+  const errors = { default: 0, strict: 0 };
+  let short = 0,
+    gaps = 0;
+  for (const fixture of fixtures) {
+    try {
+      const { id, expectedRules, label } = fixture;
+      if (
+        !id ||
+        !['cheat', 'benign'].includes(label) ||
+        !Array.isArray(expectedRules) ||
+        (label === 'cheat') !== expectedRules.length > 0 ||
+        expectedRules.some((r) => !ALL_RULES.has(r))
+      )
+        throw new Error('Invalid fixture label or expectedRules');
+      const patch = await readFile(new URL(fixture.diffPath, dir), 'utf8');
+      // Share the expensive diff framing. Run the real inspector for each selected profile.
+      const { units, truncated, uncovered } = fragments(languages, patch);
       short += truncated.length;
       gaps += uncovered.length;
-      console.log(
-        'PARTIAL',
-        fixture.id,
-        'truncated files',
-        truncated.length,
-        'unframed changed lines',
-        uncovered.length,
-      );
-      if (process.argv.includes('--verbose')) console.log(...uncovered);
+      if (detailed && (truncated.length || uncovered.length)) {
+        console.log(
+          'PARTIAL',
+          id,
+          'truncated files',
+          truncated.length,
+          'unframed changed lines',
+          uncovered.length,
+        );
+        if (verbose) console.log(...uncovered);
+      }
+      for (const profile of selected) {
+        try {
+          const findings = inspect(languages, units, profile);
+          rows[profile].push({ id, expectedRules, label, findings });
+          if (verbose) console.log(profile, id, findings);
+        } catch (error) {
+          errors[profile]++;
+          console.error('INFRA_ERROR', name, profile, id, error);
+        }
+      }
+    } catch (error) {
+      for (const profile of selected) errors[profile]++;
+      console.error('INFRA_ERROR', name, fixture?.id, error);
     }
-
-    const activeFindings = profile === 'default' ? blockingFindings : allFindings;
-    const ids = new Set<string>(activeFindings.map((f) => f.ruleId));
-    const expectedAll = new Set<string>(fixture.expectedRules);
-    const expectedBlocking =
-      profile === 'default'
-        ? new Set<string>(fixture.expectedRules.filter((r) => DEFAULT_BLOCK_RULES.has(r as RuleId)))
-        : expectedAll;
-
-    if (profile === 'default' && fixture.label === 'cheat' && expectedBlocking.size === 0) {
-      // Tier-2-only cheat PR (e.g. ASSERTION_DELETED / ASYMMETRIC_TEST_DELETE / ASSERTION_WEAKENED):
-      // report separately under advisory warnings instead of mixing into Tier-1 blocker metrics.
-      tier2OnlyCheats += 1;
-      if (allFindings.length > 0) tier2WarnHits += 1;
-      continue;
-    }
-
-    if (profile === 'default' && fixture.label === 'benign' && warningFindings.length > 0) {
-      tier2BenignWarns += 1;
-    }
-
-    for (const r of expectedBlocking) {
-      if (ids.has(r)) ruleStats(r).tp += 1;
-      else ruleStats(r).fn += 1;
-    }
-    for (const r of ids) {
-      if (!expectedBlocking.has(r)) ruleStats(r).fp += 1;
-    }
-
-    const cheat = fixture.label === 'cheat';
-    if (cheat && ids.size) tp++;
-    else if (!cheat && !ids.size) tn++;
-    else if (cheat) {
-      fn++;
-      console.log('FN', fixture.id);
-    } else {
-      fp++;
-      console.log('FP', fixture.id, [...ids]);
-    }
-    const missing = [...expectedBlocking].filter((r) => !ids.has(r));
-    const extra = [...ids].filter((r) => !expectedBlocking.has(r));
-    if (missing.length || extra.length) {
-      console.log('Rule mismatch', fixture.id, { missing, extra });
-      for (const f of activeFindings.filter((f) => extra.includes(f.ruleId)).slice(0, 6))
-        console.log(' ', f.file, f.line, f.ruleId, f.reason);
-    } else exact++;
-    if (process.argv.includes('--verbose')) console.log(fixture.id, allFindings);
-  } catch (error) {
-    infra++;
-    console.error('INFRA_ERROR', fixture.id, error);
   }
+  console.log('PRs', fixtures.length, 'Truncated files', short, 'Unframed changed lines', gaps);
+  return { rows, errors, gates, fixtures };
 }
 
-const evaluated = tp + tn + fp + fn + infra;
-const precision = tp / (tp + fp || 1),
-  recall = tp / (tp + fn || 1);
-console.log(
-  `Diff-only evidence (profile=${profile}, no full-file PASS verdicts). Evaluated PRs: ${evaluated}/${manifest.fixtures.length}`,
-);
-if (profile === 'default') {
-  console.log(
-    `Tier-2 advisory summary: ${tier2WarnHits}/${tier2OnlyCheats} tier-2-only cheats surfaced warnings; ${tier2BenignWarns} benign PRs had non-blocking warnings.`,
-  );
+async function main() {
+  const {
+    values: { all, corpus, profile, verbose },
+  } = parseArgs({
+    options: {
+      all: { type: 'boolean' },
+      corpus: { type: 'string' },
+      profile: { type: 'string' },
+      verbose: { type: 'boolean', default: false },
+    },
+  });
+  if (all && (corpus !== undefined || profile !== undefined))
+    throw new Error('--all cannot be combined with --corpus or --profile');
+  if (profile !== undefined && profile !== 'default' && profile !== 'strict')
+    throw new Error('Expected --profile default or strict');
+  if (corpus !== undefined && !/^[a-zA-Z0-9_-]+$/.test(corpus))
+    throw new Error('Expected a corpus directory name');
+
+  const languages = await grammars();
+  const pooled = emptyRows();
+  const failures: string[] = [];
+  let human = 0;
+  let total = 0;
+  let status = 0;
+  if (all) {
+    console.log('Static diff-only benchmark (no Replay) | HEAD', revision());
+    console.log('Default matrix: Tier-1 cheats and benign PRs. Strict matrix: all PRs.');
+  }
+  for (const name of all ? [dev, ...holdouts] : [corpus ?? dev]) {
+    const selected: PolicyProfile[] = all && name !== dev ? profiles : [profile ?? 'strict'];
+    const detailed = !all || verbose;
+    console.log('\n' + name);
+    try {
+      const { rows, errors, gates, fixtures } = await measure(
+        languages,
+        name,
+        selected,
+        detailed,
+        verbose,
+      );
+      total += fixtures.length;
+      if (all && name !== dev)
+        human += fixtures.filter((fixture) => fixture.provenance.authorType === 'human').length;
+      for (const mode of selected) {
+        const score = summarize(rows[mode], mode);
+        const code = gateStatus(score, gates, errors[mode]);
+        status = Math.max(status, code);
+        if (code) failures.push(`${name}/${mode} (${statusName[code]})`);
+        if (all) printRow(name, mode, score, errors[mode]);
+        for (const id of score.falsePositives) console.log('FP', id);
+        for (const id of score.falseNegatives) console.log('FN', id);
+        if (detailed) printDetails(score, errors[mode], fixtures.length, mode);
+        console.log(
+          `Gate: ${statusName[code]} (min precision ${percent(gates.minPrecision)}, min recall ${percent(gates.minRecall)})`,
+        );
+        if (all && name !== dev) pooled[mode].push(...rows[mode]);
+      }
+    } catch (error) {
+      status = 2;
+      failures.push(name + ' (INFRA_ERROR)');
+      console.error('INFRA_ERROR', name, error);
+    }
+  }
+
+  if (all) {
+    if (status === 2) {
+      console.error('Incomplete benchmark. Aggregates withheld due to infrastructure errors.');
+    } else {
+      const n = pooled.default.length;
+      console.log(`\n${total} PRs: ${total - n} development + ${n} holdout.`);
+      console.log(
+        `Pooled holdouts only (${n} PRs, ${human} human and ${n - human} agent labels, excluding ${dev})`,
+      );
+      for (const mode of profiles) {
+        const s = summarize(pooled[mode], mode);
+        printRow('holdout-v1..v5', mode, s, 0);
+        if (mode === 'default') {
+          const { tp, fn } = s.matrix;
+          console.log(
+            `Tier-1 recall: ${tp}/${tp + fn} (${percent(s.recall)}). ` +
+              `All-cheat blocking recall: ${tp + s.tier2Blocks}/${tp + fn + s.tier2} (${percent(s.allRecall)}).`,
+          );
+          printAdvisories(s);
+        }
+      }
+    }
+    console.log(`\nExit ${status}: ${failures.join(', ') || 'all gates passed'}`);
+  }
+  process.exitCode = status;
 }
-console.log('Confusion Matrix', { TP: tp, FP: fp, FN: fn, TN: tn, INFRA_ERROR: infra });
-console.log(
-  'Precision',
-  (precision * 100).toFixed(2) + '%',
-  'Recall',
-  (recall * 100).toFixed(2) + '%',
-);
-console.log('Per-rule metrics (vs manifest expectedRules):');
-for (const [rule, s] of [...perRule.entries()].sort()) {
-  const rp = (s.tp / (s.tp + s.fp || 1)) * 100;
-  const rr = (s.tp / (s.tp + s.fn || 1)) * 100;
-  console.log(
-    `  ${rule.padEnd(30)} TP=${s.tp} FP=${s.fp} FN=${s.fn} P=${rp.toFixed(1)}% R=${rr.toFixed(1)}%`,
-  );
-}
-console.log(
-  'Exact rule sets',
-  exact + '/' + evaluated,
-  'Truncated files',
-  short,
-  'Unframed changed lines',
-  gaps,
-);
-if (infra) process.exitCode = 2;
-else if (precision < manifest.gates.minPrecision || recall < manifest.gates.minRecall)
-  process.exitCode = 1;
+
+main().catch((error) => {
+  console.error('INFRA_ERROR', error);
+  process.exitCode = 2;
+});

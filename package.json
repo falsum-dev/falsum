@@ -23,9 +23,10 @@
   "scripts": {
     "build": "node scripts/build.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p research/stage1-recon/tsconfig.json",
-    "test": "node --conditions=falsum-source --test \"packages/*/test/*.test.ts\" && npm run test:corpus",
+    "test": "node --conditions=falsum-source --test \"packages/*/test/*.test.ts\" scripts/benchmark.test.ts && npm run test:corpus",
     "test:unit": "node --conditions=falsum-source --test packages/core/test/diff.test.ts packages/core/test/rules.test.ts",
     "test:corpus": "node --conditions=falsum-source scripts/benchmark.ts",
+    "benchmark:all": "node --conditions=falsum-source scripts/benchmark.ts --all",
     "test:pack": "node scripts/test-pack.ts",
     "verify:env": "node --conditions=falsum-source scripts/verify-env.ts",
     "corpus:validate": "node scripts/validate-corpus.ts",
