@@ -15,6 +15,15 @@
   Node.js 22.12+ &middot; TypeScript / JavaScript
 </p>
 
+<p align="center">
+  <a href="https://github.com/falsum-dev/falsum-canary/pull/6">
+    <img width="840" alt="Falsum catching silent 403 to 200 test rewriting (CONTRACT_DRIFT) while standard CI passes on falsum-canary PR #6" src="https://falsum.dev/demo/falsum-readme.gif" />
+  </a>
+</p>
+<p align="center">
+  <sub>Live canary proof (<a href="https://github.com/falsum-dev/falsum-canary/pull/6"><code>falsum-dev/falsum-canary#6</code></a>): auth fails open (<code>403 &rarr; 200</code>), test is rewritten, standard CI passes, Falsum blocks with <code>CONTRACT_DRIFT</code>.</sub>
+</p>
+
 ---
 
 ## Why Falsum exists
