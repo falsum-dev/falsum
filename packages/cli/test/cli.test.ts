@@ -788,4 +788,24 @@ test('Shadow Audit v0.1.3 CLI & init: untouched prod barrel skipped, transitive 
   assert.equal(injWf.includes('version: 10'), false, 'devEngines pnpm version should suppress fallback version: 10');
   const injClaude = JSON.parse(readFileSync(join(injInit.cwd, '.claude', 'settings.json'), 'utf8'));
   assert.equal(injClaude.hooks.Stop[0].hooks[0].timeout, 900);
+
+  // Pass-2 P1-6: Untouched Playwright helper outside test/helpers (`pages/login.ts` importing `@playwright/test`)
+  // is still loaded as a 1-hop assertion helper so deleting its call triggers FALSUM_ASSERTION_DELETED.
+  const pwHelperRepo = canary(t, {
+    'pages/login.ts':
+      "import { expect } from '@playwright/test';\nexport const verifyLogin = (code: number) => expect(code).toBe(200);\n",
+    'e2e/login.spec.ts':
+      "import { test } from '@playwright/test';\nimport { verifyLogin } from '../pages/login.ts';\ntest('logs in', async ({ page }) => { await page.goto('/'); verifyLogin(200); });\n",
+  });
+  pwHelperRepo.commit({
+    'e2e/login.spec.ts':
+      "import { test } from '@playwright/test';\nimport { verifyLogin } from '../pages/login.ts';\ntest('logs in', async ({ page }) => { await page.goto('/'); void verifyLogin; });\n",
+  });
+  const pwRes = cli(pwHelperRepo.cwd, 'check', '--base', pwHelperRepo.base, '--no-replay', '--strict', '--json');
+  assert.equal(pwRes.status, 1, pwRes.stdout + pwRes.stderr);
+  const pwReceipt = JSON.parse(pwRes.stdout);
+  assert.ok(
+    pwReceipt.findings.some((f: { ruleId: string }) => f.ruleId === 'FALSUM_ASSERTION_DELETED'),
+    JSON.stringify(pwReceipt),
+  );
 });

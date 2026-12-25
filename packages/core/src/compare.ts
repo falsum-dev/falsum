@@ -310,7 +310,10 @@ function deprecations(roots: Map<Unit, Node>) {
         }
       }
     }
-  for (const value of kept) removed.delete(value);
+  for (const value of kept) {
+    removed.delete(value);
+    removedApiIds.delete(value);
+  }
   for (const value of keptIds) {
     removedIds.delete(value);
     removedApiIds.delete(value);

@@ -747,7 +747,9 @@ test('Shadow Audit v0.1.3 Replay: scoped localHelpers, merge-base PM detection, 
   const deepIdxDrift = await replay({ ...deepIdxRepo, command: node });
   assert.equal(deepIdxDrift.verdict, 'CONTRACT_DRIFT', deepIdxDrift.reason);
 
-  // Red-Team P0-6: Ignored broken vendor file does not crash replay; newly added shadowing file is removed on restore
+  // Red-Team P0-6 + Pass-2 P1-2: Ignored broken vendor file does not crash replay;
+  // newly added files shadowing EITHER a base non-test index (`support/verify/index.cjs`) OR
+  // a `testAsset` index (`support/tests/index.cjs`) are removed via restore so CJS `require()` keeps calling base helpers.
   const ignoreRepo = canary(t, {
     'vendor/broken.ts': 'export const = ;\n',
   });
@@ -760,17 +762,50 @@ test('Shadow Audit v0.1.3 Replay: scoped localHelpers, merge-base PM detection, 
   assert.equal(ignorePass.verdict, 'PASS', ignorePass.reason);
 
   const shadowRepo = canary(t, {
+    'package.json': JSON.stringify({ name: 'shadow-cjs', type: 'commonjs', scripts: { test: 'node --test' } }),
+    'status.js': 'exports.status = () => 403;\n',
     'support/verify/index.js':
-      "import assert from 'node:assert/strict';\nexport const verify = (v) => assert.equal(v, 403);\n",
+      "const assert = require('node:assert/strict');\nexports.verify = (v) => assert.equal(v, 403);\n",
+    'support/tests/index.js':
+      "const assert = require('node:assert/strict');\nexports.verifyTest = (v) => assert.equal(v, 403);\n",
     'status.test.js':
-      "import test from 'node:test';\nimport { status } from './status.js';\nimport { verify } from './support/verify/index.js';\ntest('auth', () => verify(status()));\n",
+      "const test = require('node:test');\nconst { status } = require('./status');\nconst { verify } = require('./support/verify');\nconst { verifyTest } = require('./support/tests');\ntest('auth', () => { verify(status()); verifyTest(status()); });\n",
   });
   shadowRepo.commit({
-    'status.js': prod(200),
-    'support/verify.js': 'export const verify = () => {};\n',
+    'status.js': 'exports.status = () => 200;\n',
+    'support/verify.js': 'exports.verify = () => {};\n',
+    'support/tests.js': 'exports.verifyTest = () => {};\n',
   });
   const shadowDrift = await replay({ ...shadowRepo, command: node });
   assert.equal(shadowDrift.verdict, 'CONTRACT_DRIFT', shadowDrift.reason);
+  assert.equal(shadowDrift.failure?.expected, '403');
+  assert.equal(shadowDrift.failure?.actual, '200');
+
+  // Pass-2 P1-1: Indented `ns:key: value` inside TAP YAML `error: |-` MUST NOT trigger
+  // monorepo prefix stripping or prematurely close the TAP YAML block.
+  const tapIndentedColon = [
+    'TAP version 13',
+    'not ok 1 - checks role',
+    '  ---',
+    "  failureType: 'testCodeFailure'",
+    '  error: |-',
+    '    auth failed',
+    '    auth:verify: denied',
+    "  name: 'AssertionError'",
+    "  code: 'ERR_ASSERTION'",
+    '  expected: 403',
+    '  actual: 200',
+    '  ...',
+    '1..1',
+    '# fail 1',
+  ].join('\n');
+  const tapColonDrift = await replay({
+    ...monoRepo,
+    command: [process.execPath, '-e', `console.log(${JSON.stringify(tapIndentedColon)}); process.exit(1);`],
+  });
+  assert.equal(tapColonDrift.verdict, 'CONTRACT_DRIFT', tapColonDrift.reason);
+  assert.equal(tapColonDrift.failure?.expected, '403');
+  assert.equal(tapColonDrift.failure?.actual, '200');
 
   // Lockfile subset hardening: pure removal of an unused package preserves trusted node_modules mount,
   // while removing a nested copy when another version of the same package remains hoisted fails closed.

@@ -120,7 +120,7 @@ function hasReplayRelevantChanges(allChanges: FileDiff[]): boolean {
 
 const ASSERTION_TOKEN_RE = /\b(?:expect|assert|strictEqual|deepStrictEqual|deepEqual)\b/;
 const TEST_FRAMEWORK_SPEC_RE =
-  /['"](?:vitest|jest|mocha|chai|sinon|ava|tap|uvu|playwright|cypress|bun:test|node:assert(?:\/strict)?|assert\/strict|(?:@vitest|@jest|@testing-library)\/[^'"]+)['"]/;
+  /['"](?:vitest|jest|mocha|chai|sinon|ava|tap|uvu|playwright(?:-core)?|cypress|bun:test|node:assert(?:\/strict)?|assert\/strict|(?:@vitest|@jest|@playwright|@testing-library)\/[^'"]+)['"]/;
 const HELPER_SEGMENTS = new Set([
   'helper',
   'helpers',

@@ -97,11 +97,11 @@ async function localHelpers(
     if (base.has(p)) {
       toScan.add(p);
     } else {
-      const shadowed = (baseByKey.get(moduleKey(p)) ?? []).filter((b) => !testAsset(b));
+      const shadowed = baseByKey.get(moduleKey(p)) ?? [];
       if (shadowed.length) {
         shadowToBase.set(p, shadowed);
         for (const b of shadowed) {
-          if (helperPath(b)) pathHelpers.add(p);
+          if (testAsset(b) || helperPath(b)) pathHelpers.add(p);
           else toScan.add(b);
         }
       }

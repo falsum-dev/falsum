@@ -2312,4 +2312,73 @@ test('v0.1.3 Red-Team regressions: pairedApi anti-bypass, dynamicImportsBuiltArt
     { profile: 'strict' },
   );
   assert.equal(barrelHarnessPass.verdict, 'PASS', JSON.stringify(barrelHarnessPass));
+
+  // Pass-2 P1-3: Replacing destructured param `requireAdmin` with string lookup `opts['requireAdmin']`
+  // MUST NOT allow deleting the `requireAdmin` test via `pairedApi`.
+  const stringKeptBypass = check(
+    {
+      'src/auth.ts':
+        'export function authorize({ requireAdmin }: { requireAdmin?: boolean }) { return requireAdmin ? 403 : 200; }',
+      'src/auth.test.ts':
+        "import { authorize } from './auth';\n" +
+        "it('blocks admin', () => { const code = authorize({ requireAdmin: true }); expect(code).toBe(403); });\n" +
+        "it('allows default', () => { expect(authorize({})).toBe(200); });",
+    },
+    {
+      'src/auth.ts':
+        "export function authorize(opts: Record<string, boolean>) { return opts['requireAdmin'] ? 403 : 200; }",
+      'src/auth.test.ts':
+        "import { authorize } from './auth';\n" +
+        "it('allows default', () => { expect(authorize({})).toBe(200); });",
+    },
+    'strict',
+  );
+  assert.equal(stringKeptBypass.verdict, 'BLOCK');
+  assert.ok(stringKeptBypass.findings.some((f) => f.ruleId === 'FALSUM_ASYMMETRIC_TEST_DELETE'));
+
+  // Pass-2 P1-4: Diamond DAG of 28 test-helper layers resolves in linear time without exponential blowup
+  const dagFiles: Files = {};
+  for (let i = 0; i < 28; i += 1) {
+    dagFiles[`test/dag/a${i}.ts`] = `import { x as x1 } from './a${i + 1}';\nimport { x as x2 } from './b${i + 1}';\nexport const x = () => x1() + x2();`;
+    dagFiles[`test/dag/b${i}.ts`] = `import { x as x1 } from './a${i + 1}';\nimport { x as x2 } from './b${i + 1}';\nexport const x = () => x1() + x2();`;
+  }
+  dagFiles['test/dag/a28.ts'] = 'export const x = () => 1;';
+  dagFiles['test/dag/b28.ts'] = 'export const x = () => 2;';
+  dagFiles['test/dag/entry.test.ts'] =
+    "import { x } from './a0';\nit('diamond', () => { expect(x()).toBe(42); });";
+  const t0 = Date.now();
+  const dagRes = check({}, dagFiles, 'strict');
+  assert.ok(Date.now() - t0 < 5000, 'Diamond DAG took too long');
+  assert.equal(dagRes.verdict, 'BLOCK');
+  assert.ok(dagRes.findings.some((f) => f.ruleId === 'FALSUM_ZERO_SUT_IMPORT'));
+
+  // Pass-2 P1-5: Unverified `h.resolve('./dist/fake.js', 'node:' + 'path')` is blocked, while `path.join(__dirname, 'dist/app.mjs')` passes
+  const fakeResolve = check(
+    {},
+    {
+      'test/fake-resolve.test.ts':
+        "it('fake', async () => {\n" +
+        "  const h = { resolve: (_a: string, b: string) => b };\n" +
+        "  const p = await import(h.resolve('./dist/fake.js', 'node:' + 'path'));\n" +
+        "  expect(p.basename('/a/b')).toBe('b');\n" +
+        '});',
+    },
+    'strict',
+  );
+  assert.equal(fakeResolve.verdict, 'BLOCK', JSON.stringify(fakeResolve));
+  assert.ok(fakeResolve.findings.some((f) => f.ruleId === 'FALSUM_ZERO_SUT_IMPORT'));
+
+  const realPathJoin = check(
+    {},
+    {
+      'test/real-join.test.ts':
+        "import path from 'node:path';\n" +
+        "it('real', async () => {\n" +
+        "  const mod = await import(path.join(__dirname, 'dist', 'app.mjs'));\n" +
+        '  expect(mod.run()).toBe(200);\n' +
+        '});',
+    },
+    'strict',
+  );
+  assert.equal(realPathJoin.verdict, 'PASS', JSON.stringify(realPathJoin));
 });

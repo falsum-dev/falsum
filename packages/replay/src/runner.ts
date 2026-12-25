@@ -113,12 +113,13 @@ function resolveCommand(cwd: string, exe: string, args: string[]) {
 // so TAP/Node spec indentation checks keep working and `<file>:<line>:<col>:`
 // or ISO timestamps are never mangled.
 function stripMonorepoTaskPrefix(rawNoAnsi: string): string {
-  const leadTrimmed = rawNoAnsi.trimStart();
-  const turbo = leadTrimmed.match(
+  // Monorepo task prefixes (`@scope/pkg:test: `, `packages/core test: `) always begin at column 0;
+  // never trim leading indentation first so indented TAP YAML / Node spec lines stay untouched.
+  const turbo = rawNoAnsi.match(
     /^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+:[A-Za-z][A-Za-z0-9._-]*(?::[A-Za-z][A-Za-z0-9._-]*)?:\s(.*)$/,
   );
   if (turbo) {
-    const head = leadTrimmed.slice(0, leadTrimmed.indexOf(':'));
+    const head = rawNoAnsi.slice(0, rawNoAnsi.indexOf(':'));
     if (
       !/^(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|AssertionError|FAIL|PASS|Tests?|Test|http|https|file|node)$/i.test(
         head,
@@ -127,7 +128,7 @@ function stripMonorepoTaskPrefix(rawNoAnsi: string): string {
       return turbo[1]!;
     }
   }
-  const pnpmR = leadTrimmed.match(
+  const pnpmR = rawNoAnsi.match(
     /^(?:(?:packages|apps|libs|modules|workspaces)\/[A-Za-z0-9._/-]+|\.)\s+[A-Za-z][A-Za-z0-9._:-]*:\s(.*)$/,
   );
   if (pnpmR) return pnpmR[1]!;
